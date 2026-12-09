@@ -1728,6 +1728,24 @@ void graph::cppEmitterMt() {
                "  memset(&_var_start, 0, &_var_end - &_var_start);\n"
                "#endif\n");
   mtEmitter.emitStateInitialization();
+  // Reset synchronizer outputs start asserted, matching the serial model's
+  // first reset cycle. MT lookahead may read them before their owner executes.
+  const std::string resetSuffix = "__DOT__o_reset";
+  const std::string rawResetSuffix = "__DOT__o_raw_reset";
+  for (Node* node : mtEmitter.emissionNodes()) {
+    const bool resetOutput =
+        (node->name.size() >= resetSuffix.size() &&
+         node->name.compare(node->name.size() - resetSuffix.size(), resetSuffix.size(),
+                            resetSuffix) == 0) ||
+        (node->name.size() >= rawResetSuffix.size() &&
+         node->name.compare(node->name.size() - rawResetSuffix.size(), rawResetSuffix.size(),
+                            rawResetSuffix) == 0);
+    if (!resetOutput) continue;
+    const std::string emittedName = mtEmitter.isPackedRegister(node)
+                                        ? mtEmitter.packedRegisterName(node)
+                                        : node->name;
+    emitBodyLock(1, "%s = 0x1;\n", emittedName.c_str());
+  }
 
   fprintf(header, "S%s();\n", name.c_str());
   fprintf(header, "void init();\n");
