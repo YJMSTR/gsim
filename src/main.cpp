@@ -483,8 +483,12 @@ int main(int argc, char** argv) {
   // GSIM_MT_CONE_ACTIVITY=1: replace the whole-block register commit memcpy
   // with a dirty-chunk commit (only differing 64B chunks are copied,
   // bit-identical results). Stats stay off; this is the commit-block reuse.
+  // Dirty-chunk commit defaults ON since the db0b1ba champion: value-
+  // preserving and a stable 16-17% win across coremark/linux/fulltrap.
+  // GSIM_MT_CONE_ACTIVITY=0 disables explicitly (ablation control runs).
+  globalConfig.MtConeCommit = true;
   if (const char* coneActivity = std::getenv("GSIM_MT_CONE_ACTIVITY")) {
-    globalConfig.MtConeCommit = coneActivity[0] == '1';
+    globalConfig.MtConeCommit = coneActivity[0] != '0';
   }
 
   size_t size = 0, mapSize = 0;
