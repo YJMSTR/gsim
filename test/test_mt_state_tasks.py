@@ -66,10 +66,11 @@ def run(command, env):
 
 
 class StateTasksTest(unittest.TestCase):
-    def generate(self, out, design, workers, scheduler='heft', lookahead=0, extra=()):
+    def generate(self, out, design, workers, scheduler='heft', lookahead=0, extra=(), extra_env=None):
         env = {k: v for k, v in os.environ.items()
                if not k.startswith('GSIM_MT_')}
         env.update(GSIM_THREADS=str(workers), GSIM_MT_EXECUTOR='dense')
+        env.update(extra_env or {})
         run([GSIM, '--mt-mode=on', '--mt-target-tasks=64',
              '--mt-scheduler=' + scheduler, f'--mt-lookahead-window={lookahead}',
              *extra, '--dir', out, ROOT / 'test' / f'{design}.fir'], env)
@@ -105,7 +106,8 @@ class StateTasksTest(unittest.TestCase):
         run(['clang++', '-std=c++17', '-O1', '-Wno-parentheses-equality',
              '-I' + str(out), *sorted(out.glob('*.cpp')),
              ROOT / 'test' / f'{design}.cpp', '-pthread', '-o', exe], env)
-        return run([exe], env).stdout.strip()
+        result = run([exe], env)
+        return (result.stdout + result.stderr).strip()
 
     def test_lookahead_trace_equivalence(self):
         # lookahead-0 strict is the baseline executor; every lookahead window
@@ -184,6 +186,51 @@ class StateTasksTest(unittest.TestCase):
                                      0 if max_writes == 0 else 2)
                     signatures.append(self.simulate(out, design, env))
             self.assertEqual(len(set(signatures)), 1, (design, signatures))
+
+    def test_guarded_execution_default_off_identity(self):
+        with tempfile.TemporaryDirectory(prefix='mt-guarded-identity-') as directory:
+            trees = []
+            for mode, extra_env in [('unset', None), ('off', {'GSIM_MT_GUARDED_EXEC': '0'})]:
+                out = Path(directory) / mode
+                out.mkdir()
+                self.generate(out, 'mt-guarded-exec', 4, lookahead=64, extra_env=extra_env)
+                trees.append({path.name: path.read_bytes()
+                              for path in sorted(out.iterdir()) if path.is_file()})
+            self.assertEqual(trees[0], trees[1])
+
+    def test_guarded_execution_cycle_and_side_effect_equivalence(self):
+        baseline = None
+        for workers in (1, 2, 4):
+            for lookahead in (0, 64):
+                for mode in ('0', '1'):
+                    with self.subTest(workers=workers, lookahead=lookahead, mode=mode), \
+                            tempfile.TemporaryDirectory(prefix='mt-guarded-trace-') as directory:
+                        out = Path(directory)
+                        env, members = self.generate(
+                            out, 'mt-guarded-exec', workers, lookahead=lookahead,
+                            extra_env={'GSIM_MT_GUARDED_EXEC': mode})
+                        selected_path = out / 'mt-guarded-exec.tsv'
+                        if mode == '0':
+                            self.assertFalse(selected_path.exists())
+                        else:
+                            with selected_path.open(newline='') as stream:
+                                selected = list(csv.DictReader(stream, delimiter='\t'))
+                            self.assertTrue(selected)
+                            selected_names = {row['name'] for row in selected}
+                            self.assertTrue({'guarded_value', 'positive_value', 'negative_value',
+                                             'nested_value', 'fanout_value', 'fanout_second',
+                                             'side_value', 'memory_data'} <= selected_names)
+                            self.assertFalse({'shared_value', 'array_index', 'reset_condition',
+                                              'async_condition'} & selected_names)
+                            self.assertTrue(any(int(row['guard']) > 0 for row in selected))
+                            self.assertTrue(any(int(row['guard']) < 0 for row in selected))
+                        trace = self.simulate(out, 'mt-guarded-exec', env)
+                        if baseline is None:
+                            baseline = trace
+                        self.assertEqual(trace, baseline)
+        lines = baseline.splitlines()
+        self.assertEqual(sum(line.startswith('C ') for line in lines), 512)
+        self.assertEqual(sum(line.startswith('SIDE ') for line in lines), 409)
 
 
 if __name__ == '__main__':

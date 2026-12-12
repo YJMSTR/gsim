@@ -96,6 +96,10 @@ bool CppEmitterMt::enabled() const { return enabled_; }
 
 void CppEmitterMt::prepare() {
   if (!enabled()) return;
+  const bool guarded = positiveEnv("GSIM_MT_GUARDED_EXEC", 0) == 1;
+  if (guarded || positiveEnv("GSIM_MT_STRUCT_CENSUS", 0) == 1)
+    structuralSites_ = censusMtStructure(graph_);
+  if (guarded) applyMtGuardedExecution(graph_, structuralSites_);
   MtTaskPartitioner::build(graph_, static_cast<MtTaskPlan&>(*this), targetTasks_);
   MtTaskLowerer::generateStmtTrees(graph_, static_cast<MtTaskPlan&>(*this));
   MtWorkerBuilder::build(graph_, static_cast<MtTaskPlan&>(*this), static_cast<MtWorkerPlan&>(*this),
@@ -138,6 +142,34 @@ void CppEmitterMt::prepare() {
             bestTask, tasks_[bestTask].cost, bestInputs, bestBytes, bestScore);
   }
   writeTaskPhaseReport();
+  if (!structuralSites_.empty()) writeStructuralTaskMap();
+}
+
+void CppEmitterMt::writeStructuralTaskMap() const {
+  const std::string path = globalConfig.OutputDir + "/mt-structural-tasks.tsv";
+  const std::string edgePath = globalConfig.OutputDir + "/mt-structural-edges.tsv";
+  FILE* rows = std::fopen(path.c_str(), "w");
+  FILE* edges = std::fopen(edgePath.c_str(), "w");
+  Assert(rows && edges, "cannot open structural census task maps");
+  std::fprintf(rows, "node\ttask\tworker\tcross_task_users\tcross_worker_users\n");
+  std::fprintf(edges, "producer\tconsumer\n");
+  for (size_t taskId = 0; taskId < tasks_.size(); ++taskId) {
+    const Task& task = tasks_[taskId];
+    for (int target : task.successors) std::fprintf(edges, "%zu\t%d\n", taskId, target);
+    for (const Node* node : task.members) {
+      if (!structuralSites_.count(node->id)) continue;
+      unsigned crossTask = 0, crossWorker = 0;
+      for (const Node* user : node->next) {
+        auto target = taskByNode_.find(const_cast<Node*>(user));
+        if (target == taskByNode_.end() || static_cast<size_t>(target->second) == taskId) continue;
+        ++crossTask;
+        crossWorker += tasks_[static_cast<size_t>(target->second)].owner != task.owner;
+      }
+      std::fprintf(rows, "%d\t%zu\t%d\t%u\t%u\n", node->id, taskId, task.owner, crossTask, crossWorker);
+    }
+  }
+  Assert(std::fclose(rows) == 0, "cannot finish structural task map");
+  Assert(std::fclose(edges) == 0, "cannot finish structural edge map");
 }
 
 void CppEmitterMt::writeTaskPhaseReport() const {
@@ -673,7 +705,16 @@ void CppEmitterMt::emitInstructions(const std::vector<InstInfo>& instructions, i
       case SUPER_INFO_DEDENT:
         emitText(--indent, false, mapRegisterNames(inst.inst) + "\n");
         break;
-      case SUPER_INFO_STR: emitText(indent, false, mapRegisterNames(inst.inst) + "\n"); break;
+      case SUPER_INFO_STR: {
+        // Line-table-only diagnostics. Keep unlabeled statements in a different
+        // source namespace so compiler-elided sites are measurable as absent.
+        const bool tagged = inst.node && structuralSites_.count(inst.node->id) &&
+                            inst.inst.find('\n') == std::string::npos;
+        if (tagged) emitText(0, false, "#line " + std::to_string(inst.node->id + 1) + " \"mt-structural-sites\"\n");
+        emitText(indent, false, mapRegisterNames(inst.inst) + "\n");
+        if (tagged) emitText(0, false, "#line 1 \"mt-structural-unmapped\"\n");
+        break;
+      }
       case SUPER_INFO_ASSIGN_BEG:
       case SUPER_INFO_ASSIGN_END: break;
     }

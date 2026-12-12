@@ -13,6 +13,8 @@
 #include "mtTaskPartition.h"
 #include "mtTaskSchedule.h"
 
+#include "mtStructural.h"
+
 class graph;
 class Node;
 class SuperNode;
@@ -62,6 +64,7 @@ class CppEmitterMt : private MtTaskPlan, private MtWorkerPlan {
   std::string resultReuseName(Node* node) const;
   void buildRegisterStorageNames();
   void writeTaskPhaseReport() const;
+  void writeStructuralTaskMap() const;
   std::string mapRegisterNames(const std::string& text) const;
 
   graph& graph_;
@@ -72,6 +75,7 @@ class CppEmitterMt : private MtTaskPlan, private MtWorkerPlan {
   int lookaheadWindow_ = 128;
   bool lookaheadStats_ = false;
   std::unordered_set<int> resultReuseTasks_;
+  MtStructuralSites structuralSites_;
   std::map<Node*, std::string> packedRegisterNames_;
   std::unordered_map<std::string, std::string> packedRegisterNamesByText_;
 };

@@ -336,7 +336,7 @@ class InstInfo{
 public:
   SuperInfo infoType = SUPER_INFO_STR;
   std::string inst;
-  Node* node;
+  Node* node = nullptr;
   InstInfo(SuperInfo _type, Node* _node) {
     infoType = _type;
     node = _node;
