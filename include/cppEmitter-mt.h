@@ -7,6 +7,7 @@
 #include <map>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "mtTaskPartition.h"
@@ -57,6 +58,8 @@ class CppEmitterMt : private MtTaskPlan, private MtWorkerPlan {
   void emitStateUpdateFunction(const StateUpdate& update);
   void emitInstructions(const std::vector<InstInfo>& instructions, int indent);
   void emitTask(const Task& task, int indent);
+  bool resultReuseInputs(const Task& task, std::vector<Node*>& inputs) const;
+  std::string resultReuseName(Node* node) const;
   void buildRegisterStorageNames();
   void writeTaskPhaseReport() const;
   std::string mapRegisterNames(const std::string& text) const;
@@ -68,6 +71,7 @@ class CppEmitterMt : private MtTaskPlan, private MtWorkerPlan {
   int resetChunk_ = 4096;
   int lookaheadWindow_ = 128;
   bool lookaheadStats_ = false;
+  std::unordered_set<int> resultReuseTasks_;
   std::map<Node*, std::string> packedRegisterNames_;
   std::unordered_map<std::string, std::string> packedRegisterNamesByText_;
 };

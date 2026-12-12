@@ -75,7 +75,21 @@ CppEmitterMt::CppEmitterMt(graph& graph)
       targetTasks_(globalConfig.MtTargetTasks),
       resetChunk_(resetChunkSize()),
       lookaheadWindow_(globalConfig.MtLookaheadWindow),
-      lookaheadStats_(globalConfig.MtLookaheadStats) {}
+      lookaheadStats_(globalConfig.MtLookaheadStats) {
+  if (const char* selected = std::getenv("GSIM_MT_RESULT_REUSE_TASKS")) {
+    const char* cursor = selected;
+    while (*cursor != '\0') {
+      char* end = nullptr;
+      const unsigned long task = std::strtoul(cursor, &end, 10);
+      Assert(end != cursor && end != nullptr && task <= INT_MAX,
+             "invalid GSIM_MT_RESULT_REUSE_TASKS entry at %s", cursor);
+      resultReuseTasks_.insert(static_cast<int>(task));
+      cursor = end;
+      if (*cursor == ',') ++cursor;
+      else Assert(*cursor == '\0', "invalid GSIM_MT_RESULT_REUSE_TASKS separator at %s", cursor);
+    }
+  }
+}
 
 bool CppEmitterMt::enabled() const { return enabled_; }
 
@@ -87,6 +101,42 @@ void CppEmitterMt::prepare() {
   MtWorkerBuilder::build(graph_, static_cast<MtTaskPlan&>(*this), static_cast<MtWorkerPlan&>(*this),
                          workerCount_, resetChunk_);
   buildRegisterStorageNames();
+  const char* autoReuse = std::getenv("GSIM_MT_RESULT_REUSE_AUTO");
+  if (autoReuse != nullptr && std::strcmp(autoReuse, "1") == 0) {
+    Assert(resultReuseTasks_.empty(), "result-reuse auto selection conflicts with explicit whitelist");
+    const char* filter = std::getenv("GSIM_MT_RESULT_REUSE_FILTER");
+    size_t bestTask = tasks_.size();
+    double bestScore = -1.0;
+    size_t bestBytes = 0;
+    size_t bestInputs = 0;
+    for (size_t taskId = 0; taskId < tasks_.size(); ++taskId) {
+      const Task& task = tasks_[taskId];
+      if (filter != nullptr && filter[0] != '\0') {
+        const bool match = std::any_of(task.members.begin(), task.members.end(), [&](Node* node) {
+          return node->name.find(filter) != std::string::npos;
+        });
+        if (!match) continue;
+      }
+      if (task.cost < 1000) continue;
+      std::vector<Node*> inputs;
+      if (!resultReuseInputs(task, inputs)) continue;
+      size_t bytes = 0;
+      for (Node* input : inputs) {
+        size_t fieldBytes = std::max(1, (input->width + 7) / 8);
+        for (int dimension : input->dimension) fieldBytes *= upperPower2(dimension);
+        bytes += fieldBytes;
+      }
+      if (bytes == 0 || bytes > 256) continue;
+      const double score = static_cast<double>(task.cost) / (bytes + 16);
+      if (score > bestScore) {
+        bestTask = taskId; bestScore = score; bestBytes = bytes; bestInputs = inputs.size();
+      }
+    }
+    Assert(bestTask < tasks_.size(), "no safe high-cost small-input result-reuse candidate");
+    resultReuseTasks_.insert(static_cast<int>(bestTask));
+    fprintf(stderr, "[cppEmitter-mt] result-reuse-auto task=%zu cost=%d inputs=%zu input_bytes=%zu score=%.3f\n",
+            bestTask, tasks_[bestTask].cost, bestInputs, bestBytes, bestScore);
+  }
   writeTaskPhaseReport();
 }
 
@@ -171,6 +221,59 @@ std::string CppEmitterMt::packedRegisterName(Node* node) const {
   Assert(found != packedRegisterNames_.end(), "missing packed register name for %s",
          node->name.c_str());
   return found->second;
+}
+
+bool CppEmitterMt::resultReuseInputs(const Task& task, std::vector<Node*>& inputs) const {
+  inputs.clear();
+  if (task.kind != MtTaskKind::Normal) return false;
+  auto unsafe = [](Node* node) {
+    if (node->isExt() || node->isReset()) return true;
+    switch (node->type) {
+      case NODE_SPECIAL: case NODE_MEMORY: case NODE_READER: case NODE_WRITER:
+      case NODE_READWRITER: case NODE_INFER: case NODE_REG_DST: case NODE_REG_RESET:
+        return true;
+      default: return false;
+    }
+  };
+  std::unordered_set<Node*> internal(task.members.begin(), task.members.end());
+  internal.insert(task.localNodes.begin(), task.localNodes.end());
+  for (Node* member : task.members) if (unsafe(member)) return false;
+  auto byId = [](const Node* lhs, const Node* rhs) { return lhs->id < rhs->id; };
+  std::set<Node*, decltype(byId)> external(byId);
+  for (Node* member : task.members) {
+    for (ExpTree* tree : member->assignTree) {
+      std::set<Node*> referenced;
+      collectReferencedNodes(tree->getRoot(), referenced);
+      collectReferencedNodes(tree->getlval(), referenced);
+      for (Node* reference : referenced) {
+        if (reference->status == CONSTANT_NODE) continue;
+        if (internal.count(reference) != 0 && reference->type != NODE_INP) continue;
+        if (unsafe(reference)) return false;
+        external.insert(reference);
+      }
+    }
+  }
+  for (const InstInfo& instruction : *task.insts) {
+    std::string text = instruction.inst;
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+      return static_cast<char>(std::tolower(c));
+    });
+    for (const char* marker : {"assert", "printf", "fflush", "difftest", "diffext",
+                               "mem1r1w", "simjtag", "topdown", "putc"}) {
+      if (text.find(marker) != std::string::npos) return false;
+    }
+  }
+  if (external.empty()) return false;
+  inputs.assign(external.begin(), external.end());
+  return true;
+}
+
+std::string CppEmitterMt::resultReuseName(Node* node) const {
+  if (isPackedRegister(node)) return packedRegisterName(node);
+  if (isWorkerLocal(node)) {
+    return "mtWorkerStateW" + std::to_string(workerLocalOwner(node)) + "." + node->name;
+  }
+  return mapRegisterNames(node->name);
 }
 
 void CppEmitterMt::buildRegisterStorageNames() {
@@ -442,6 +545,15 @@ void CppEmitterMt::emitClassMembers(FILE* header) const {
   fprintf(header, "void mtApplyAsyncResets();\n");
   fprintf(header, "void mtReplayAfterAsyncReset();\n");
   for (size_t taskId = 0; taskId < tasks_.size(); ++taskId) fprintf(header, "void mtTask%zu();\n", taskId);
+  if (!resultReuseTasks_.empty()) {
+    fprintf(header, "struct MtResultReuseCache { bool valid = false; std::vector<uint8_t> snapshot; "
+                    "uint64_t calls = 0, hits = 0, compareTsc = 0, bodyTsc = 0; };\n");
+    for (int taskId : resultReuseTasks_) {
+      Assert(taskId >= 0 && static_cast<size_t>(taskId) < tasks_.size(),
+             "result-reuse task %d exceeds generated MTask count %zu", taskId, tasks_.size());
+      fprintf(header, "MtResultReuseCache mtResultReuse%d;\n", taskId);
+    }
+  }
   fprintf(header, "~S%s();\n", graph_.name.c_str());
 }
 
@@ -607,7 +719,54 @@ void CppEmitterMt::emitTask(const Task& task, int indent) {
     }
   }
 
+  const size_t taskId = static_cast<size_t>(&task - tasks_.data());
+  if (resultReuseTasks_.count(taskId) == 0) {
+    emitInstructions(*task.insts, indent);
+    return;
+  }
+  std::vector<Node*> inputs;
+  Assert(resultReuseInputs(task, inputs),
+         "result-reuse task %zu is unsafe or has no external inputs", taskId);
+  emitText(indent, false,
+           "static const bool mtReuseEnabled = std::getenv(\"GSIM_MT_RESULT_REUSE\") != nullptr && "
+           "std::strcmp(std::getenv(\"GSIM_MT_RESULT_REUSE\"), \"1\") == 0;\n");
+  emitText(indent, false, "if (!mtReuseEnabled) {\n");
+  emitInstructions(*task.insts, indent + 1);
+  emitText(indent + 1, false, "return;\n");
+  emitText(indent, false, "}\n");
+  emitText(indent, false, "uint64_t mtReuseStart = __builtin_ia32_rdtsc();\n");
+  emitText(indent, false, "auto& mtReuseCache = mtResultReuse" + std::to_string(taskId) + ";\n");
+  emitText(indent, false, "++mtReuseCache.calls;\n");
+  emitText(indent, false, "bool mtReuseSame = mtReuseCache.valid;\n");
+  std::string totalBytes = "0";
+  for (Node* input : inputs) {
+    const std::string name = resultReuseName(input);
+    emitText(indent, false, "if (mtReuseSame) mtReuseSame = std::memcmp(&(" + name +
+                 "), mtReuseCache.snapshot.data() + " + totalBytes + ", sizeof(" + name +
+                 ")) == 0;\n");
+    totalBytes += " + sizeof(" + name + ")";
+  }
+  emitText(indent, false, "if (mtReuseSame) {\n");
+  emitText(indent + 1, false, "++mtReuseCache.hits;\n");
+  emitText(indent + 1, false,
+           "mtReuseCache.compareTsc += __builtin_ia32_rdtsc() - mtReuseStart;\n");
+  emitText(indent + 1, false, "return;\n");
+  emitText(indent, false, "}\n");
+  emitText(indent, false, "mtReuseCache.snapshot.resize(" + totalBytes + ");\n");
+  std::string offset = "0";
+  for (Node* input : inputs) {
+    const std::string name = resultReuseName(input);
+    emitText(indent, false, "__builtin_memcpy(mtReuseCache.snapshot.data() + " + offset +
+                 ", &(" + name + "), sizeof(" + name + "));\n");
+    offset += " + sizeof(" + name + ")";
+  }
+  emitText(indent, false,
+           "mtReuseCache.compareTsc += __builtin_ia32_rdtsc() - mtReuseStart;\n");
+  emitText(indent, false, "uint64_t mtReuseBodyStart = __builtin_ia32_rdtsc();\n");
   emitInstructions(*task.insts, indent);
+  emitText(indent, false,
+           "mtReuseCache.bodyTsc += __builtin_ia32_rdtsc() - mtReuseBodyStart;\n");
+  emitText(indent, false, "mtReuseCache.valid = true;\n");
 }
 
 void CppEmitterMt::emitDefinitions() {
@@ -833,6 +992,20 @@ void CppEmitterMt::emitDefinitions() {
       "  mtThreads.clear();\n"
       "}\n";
   runtime += className + "::~" + className + "() {\n  mtStopWorkers();\n";
+  if (!resultReuseTasks_.empty()) {
+    runtime += "  if (std::getenv(\"GSIM_MT_RESULT_REUSE_REPORT\")) {\n";
+    for (int taskId : resultReuseTasks_) {
+      const std::string cache = "mtResultReuse" + std::to_string(taskId);
+      runtime += "    fprintf(stderr, \"[mt-result-reuse] task=" + std::to_string(taskId) +
+                 " calls=%llu hits=%llu compare_tsc=%llu body_tsc=%llu input_bytes=%zu\\n\",\n"
+                 "            static_cast<unsigned long long>(" + cache + ".calls), " +
+                 "static_cast<unsigned long long>(" + cache + ".hits), " +
+                 "static_cast<unsigned long long>(" + cache + ".compareTsc), " +
+                 "static_cast<unsigned long long>(" + cache + ".bodyTsc), " + cache +
+                 ".snapshot.size());\n";
+    }
+    runtime += "  }\n";
+  }
   if (lookaheadStats_ && lookaheadWindow_ > 0) {
     runtime +=
         "  for (int worker = 0; worker < kMtWorkerCount; ++worker) {\n"

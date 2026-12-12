@@ -12,6 +12,8 @@
 #include <numeric>
 #include <queue>
 #include <set>
+#include <cstdlib>
+#include <limits>
 #include <unordered_map>
 #include <utility>
 
@@ -370,6 +372,12 @@ void buildStateUpdates(graph& graph, const MtTaskPlan& tasks,
   const size_t targetRegisterBytes = std::max<size_t>(
       1, (totalRegisterBytes + static_cast<size_t>(workerCount) - 1) /
              static_cast<size_t>(workerCount));
+  const bool jointStatePlacement = []() {
+    const char* value = std::getenv("GSIM_MT_JOINT_STATE_PLACEMENT");
+    return value != nullptr && value[0] == '1';
+  }();
+  size_t jointReaderMoves = 0;
+  size_t jointReaderMoveBytes = 0;
 
   std::vector<int> preferredOwner(registers.size(), -1);
   for (size_t index = 0; index < registers.size(); ++index) {
@@ -417,6 +425,7 @@ void buildStateUpdates(graph& graph, const MtTaskPlan& tasks,
   size_t sparseRegisterWrites = 0;
   for (size_t index = 0; index < registers.size(); ++index) {
     Node* reg = registers[index];
+    Node* dst = reg->getDst();
     const MtSparseRegister* sparse = sparseRegister(reg);
     const size_t cost = registerUpdateCost(reg);
     const int preferred = preferredOwner[index];
@@ -434,11 +443,53 @@ void buildStateUpdates(graph& graph, const MtTaskPlan& tasks,
       // every cycle boundary.
       worker = preferred;
     } else if (preferred >= 0) {
-      const size_t preferredLoad = workerLoad[static_cast<size_t>(preferred)];
-      if ((preferredLoad <= targetRegisterBytes &&
-           cost <= targetRegisterBytes - preferredLoad) ||
-          (preferredLoad == 0 && cost > targetRegisterBytes)) {
-        worker = preferred;
+      if (jointStatePlacement) {
+        std::vector<double> affinity(static_cast<size_t>(workerCount), 0.0);
+        auto producerTask = tasks.taskByNode_.find(dst);
+        Assert(producerTask != tasks.taskByNode_.end(),
+               "joint state producer %s has no compute MTask", dst->name.c_str());
+        affinity[static_cast<size_t>(preferred)] +=
+            std::max(1, tasks.tasks_[static_cast<size_t>(producerTask->second)].cost);
+        std::set<Node*> readers;
+        readers.insert(reg->next.begin(), reg->next.end());
+        readers.insert(reg->depNext.begin(), reg->depNext.end());
+        for (Node* reader : readers) {
+          auto readerTask = tasks.taskByNode_.find(reader);
+          if (readerTask == tasks.taskByNode_.end()) continue;
+          const MtTask& readerOwner = tasks.tasks_[static_cast<size_t>(readerTask->second)];
+          if (readerOwner.owner < 0 || readerOwner.owner >= workerCount) continue;
+          affinity[static_cast<size_t>(readerOwner.owner)] += std::max(1, readerOwner.cost);
+        }
+        const double totalAffinity = std::accumulate(affinity.begin(), affinity.end(), 0.0);
+        Assert(totalAffinity > 0.0, "joint state producer affinity is empty for %s",
+               reg->name.c_str());
+        double bestScore = -std::numeric_limits<double>::infinity();
+        for (int candidate = 0; candidate < workerCount; ++candidate) {
+          if (affinity[static_cast<size_t>(candidate)] == 0.0 && candidate != lightest) continue;
+          const size_t load = workerLoad[static_cast<size_t>(candidate)];
+          const bool fits = (load <= targetRegisterBytes && cost <= targetRegisterBytes - load) ||
+                            (load == 0 && cost > targetRegisterBytes);
+          if (!fits) continue;
+          // Balance the actual update bytes while co-locating the current-state
+          // commit with both its next-state producer and next-cycle readers.
+          const double balance = static_cast<double>(load + cost) / targetRegisterBytes;
+          const double score = affinity[static_cast<size_t>(candidate)] / totalAffinity - balance;
+          if (score > bestScore) {
+            bestScore = score;
+            worker = candidate;
+          }
+        }
+        if (worker != preferred) {
+          ++jointReaderMoves;
+          jointReaderMoveBytes += cost;
+        }
+      } else {
+        const size_t preferredLoad = workerLoad[static_cast<size_t>(preferred)];
+        if ((preferredLoad <= targetRegisterBytes &&
+             cost <= targetRegisterBytes - preferredLoad) ||
+            (preferredLoad == 0 && cost > targetRegisterBytes)) {
+          worker = preferred;
+        }
       }
     }
     workerLoad[static_cast<size_t>(worker)] += cost;
@@ -461,7 +512,6 @@ void buildStateUpdates(graph& graph, const MtTaskPlan& tasks,
       copiedRegisterLoad[static_cast<size_t>(worker)] += cost;
       copiedRegisterBytes += cost;
     }
-    Node* dst = reg->getDst();
     if (dst->status == CONSTANT_NODE) {
       Assert(reg->dimension.empty() && dst->computeInfo != nullptr,
              "constant MT register destination %s is not a scalar constant",
@@ -637,6 +687,10 @@ void buildStateUpdates(graph& graph, const MtTaskPlan& tasks,
           "local-bytes=%zu->%zu/%zu target-worker-bytes=%zu\n",
           preferredRegisters, baselineLocalRegisters, localRegisters,
           baselineLocalBytes, localBytes, preferredBytes, targetRegisterBytes);
+  if (jointStatePlacement) {
+    fprintf(stderr, "[cppEmitter-mt] joint-state-placement writer-reader-moves=%zu bytes=%zu\n",
+            jointReaderMoves, jointReaderMoveBytes);
+  }
   fprintf(stderr,
           "[cppEmitter-mt] memory-commits writers=%zu pending-bytes=%zu "
           "min-worker-state-bytes=%zu max-worker-state-bytes=%zu\n",
