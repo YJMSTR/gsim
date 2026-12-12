@@ -66,6 +66,80 @@ std::string nodeDeclaration(Node* node) {
   return declaration;
 }
 
+constexpr char kWaitFrontierHelpers[] = R"GSIM(static bool mtUseWaitFrontier() {
+  static const bool enabled = [] {
+    const char* mode = getenv("GSIM_MT_WAIT_FRONTIER");
+    return mode && strcmp(mode, "1") == 0;
+  }();
+  return enabled;
+}
+struct MtWaitFrontierStats {
+  int worker = -1;
+  unsigned long long waits = 0, overtakes = 0;
+  ~MtWaitFrontierStats() {
+    if (waits)
+      fprintf(stderr, "[mt-wait-frontier] worker=%d waits=%llu overtakes=%llu\n",
+              worker, waits, overtakes);
+  }
+};
+static thread_local MtWaitFrontierStats mtWaitFrontierStats;
+
+template <class Dispatch, class Token, std::size_t Words>
+static __attribute__((noinline)) uint32_t mtPickWaitFrontierTask(
+    const Dispatch* entries, uint32_t head, uint32_t end, uint8_t parity,
+    const uint64_t (&done)[Words], const uint32_t* localSlots,
+    const uint32_t* remoteSlots, const Token* tokens) {
+  struct Pending { uint32_t position, nextWait, waitEnd; };
+  Pending frontier[Words * 64];
+  std::size_t size = 0;
+  for (uint32_t position = head; position < end; ++position) {
+    if (done[position >> 6] & (uint64_t{1} << (position & 63))) continue;
+    const Dispatch& entry = entries[position];
+    uint32_t local = entry.localWaitBegin;
+    for (; local < entry.localWaitEnd; ++local) {
+      const uint32_t predecessor = localSlots[local];
+      if (predecessor >= head && !(done[predecessor >> 6] & (uint64_t{1} << (predecessor & 63))))
+        break;
+    }
+    if (local == entry.localWaitEnd)
+      frontier[size++] = {position, entry.waitBegin, entry.waitEnd};
+  }
+  // The head is in the frontier: all its local predecessors precede it.
+  // No local dependency changes until we run a task, and the cycle join
+  // prevents a token observed for this parity from being overwritten.
+  for (;;) {
+    for (std::size_t i = 0; i < size; ++i) {
+      auto& pending = frontier[i];
+      while (pending.nextWait != pending.waitEnd &&
+             tokens[remoteSlots[pending.nextWait]].value.load(std::memory_order_acquire) == parity)
+        ++pending.nextWait;
+      if (pending.nextWait == pending.waitEnd) return pending.position;
+    }
+    __asm__ __volatile__("pause" ::: "memory");
+  }
+}
+)GSIM";
+
+constexpr char kWaitFrontierInit[] = R"GSIM(  fprintf(stderr, "[mt-wait-frontier] enabled=%d\n", int(mtUseWaitFrontier()));
+)GSIM";
+
+constexpr char kWaitFrontierFullMiss[] = R"GSIM(    if (mtUseWaitFrontier()) {
+      const uint32_t ready = mtPickWaitFrontierTask(entries, head, scanEnd, parity,
+                                                  doneBits, mtLocalWaitSlots,
+                                                  mtWaitSlots, mtReadyTokens);
+      MTBP_TICK(worker, mtBpSpinReady);
+      if (mtBubbleProfile) {
+        mtWaitFrontierStats.worker = worker;
+        ++mtWaitFrontierStats.waits;
+        mtWaitFrontierStats.overtakes += ready != head;
+      }
+      runTask(entries[ready]);
+      if (ready == head) ++head;
+      else doneBits[ready >> 6] |= uint64_t{1} << (ready & 63);
+      continue;
+    }
+)GSIM";
+
 }  // namespace
 
 CppEmitterMt::CppEmitterMt(graph& graph)
@@ -898,6 +972,9 @@ void CppEmitterMt::emitDefinitions() {
   }
 
   std::string runtime;
+  const bool emitWaitFrontier = lookaheadWindow_ > 0 &&
+                               positiveEnv("GSIM_MT_EMIT_WAIT_FRONTIER", 0) == 1;
+  if (emitWaitFrontier) runtime += kWaitFrontierHelpers;
   // Bubble-profiling helpers. mtBpTick is a plain per-worker accumulator: each
   // bucket receives the tsc interval elapsed since the previous tick, so the
   // buckets of one worker partition its wall time between the first and last
@@ -951,8 +1028,9 @@ void CppEmitterMt::emitDefinitions() {
       "      mtBubbleTaskTimesPath = taskTimes;\n"
       "      fprintf(stderr, \"[mt-bubble] per-task timing enabled, CSV -> %s\\n\", taskTimes);\n"
       "    }\n"
-      "  }\n"
-      "  mtEnabled = true;\n}\n";
+      "  }\n";
+  if (emitWaitFrontier) runtime += kWaitFrontierInit;
+  runtime += "  mtEnabled = true;\n}\n";
 
   runtime += "void " + className + "::mtPinWorker(int worker) {\n";
   runtime += "  const char* affinity = getenv(\"GSIM_MT_CPU_AFFINITY\");\n";
@@ -1111,6 +1189,7 @@ void CppEmitterMt::emitDefinitions() {
         "    }\n"
         "    if (progressed) continue;\n";
     if (lookaheadStats_) runtime += "    ++mtLookaheadStats[worker].fullMiss;\n";
+    if (emitWaitFrontier) runtime += kWaitFrontierFullMiss;
     runtime +=
         "    for (uint32_t i = headEntry.waitBegin; i < headEntry.waitEnd; ++i) {\n"
         "      const uint32_t mtBpSlot = mtWaitSlots[i];\n"
