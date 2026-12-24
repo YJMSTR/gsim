@@ -18,7 +18,7 @@ def reduce_dag(pred):
     return result
 
 
-def emit(out, name, units, edges, owner, diagnostics):
+def emit(out, name, units, edges, owner, diagnostics, prefix):
     """Append cold/prime/steady metadata matching Plan.ops' flat lane order."""
     assert name in ('cold', 'prime', 'steady')
     width = max(owner)+1
@@ -116,8 +116,28 @@ def emit(out, name, units, edges, owner, diagnostics):
              f'issue_{name}_ops,issue_{name}_waits,issue_{name}_tokens}};')
 
         if name == 'steady':
+            # A release may represent multiple same-lane sources. Re-close
+            # the candidate set over the actual (reduced) issue graph. No
+            # worker may wait on a host token or publish a deferred effect.
+            eligible = set()
+            masks = [[0, 0] for _ in rows]
+            for op, group in enumerate(units):
+                if not lanes[op] or group[0] not in prefix:
+                    continue
+                assert len(group) == 1
+                if local[op] <= eligible and all(src in eligible for src in remote[op]):
+                    eligible.add(op)
+                    pos = position[op]
+                    masks[lanes[op]][pos >> 6] |= 1 << (pos & 63)
+            line('static constexpr Word front[width][2]={')
+            for lo, hi in masks:
+                line(f'{{0x{lo:x}ull,0x{hi:x}ull}},')
+            line('};')
+            line(f'static constexpr unsigned frontCount={len(eligible)};')
             line('inline const IssueSchedule &issue_schedule_for(const Plan &plan){')
             line('  if(&plan==&cold)return issue_cold_schedule;')
             line('  if(&plan==&prime)return issue_prime_schedule;')
             line('  return issue_steady_schedule;')
             line('}')
+            return len(eligible)
+    return 0

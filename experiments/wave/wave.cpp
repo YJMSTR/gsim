@@ -51,12 +51,14 @@ struct Team {
   bool transferMoved = false, sawReset = false, skipUpdate = false, split = false;
   bool lookahead = false, distribute = false, live = false;
   unsigned window = 0, search = 12;
-  bool partial = false, rolling = false, closed = false;
+  bool partial = false, rolling = false, closed = false, preissue = false;
   Word launched = 0;
   Word inflight = 0, steps = 0, ahead = 0, overlapped = 0;
 #ifdef WAVE_TRACE
   struct alignas(64) Range { Word first, last; } times[width];
-  Word interleaved = 0;
+  // Trace-only witnesses, sampled before returning from NEMU to the host.
+  Counter frontGeneration[width], frontCompleted[width];
+  Word interleaved = 0, coveredDrains = 0;
 #endif
 } team;
 #ifdef WAVE_TRACE
@@ -84,12 +86,7 @@ void worker(SSimTop &d, unsigned id, Word gen) {
     // now, before workers may read Dst(T) in a T+1 codelet.
     if (team.transferMoved && apply[id]) apply[id](&d);
     team.state[id].value.store(gen, std::memory_order_release);
-    if (id) {
-      while (team.run.value.load(std::memory_order_acquire) < gen) {
-        if (d.mtStop.load(std::memory_order_acquire)) return;
-        __builtin_ia32_pause();
-      }
-    } else if (!team.partial) {
+    if (!id && !team.partial) {
       for (unsigned i = 1; i < width; ++i) wait(team.state[i], gen);
       team.run.value.store(gen, std::memory_order_release);
     }
@@ -136,9 +133,18 @@ void worker(SSimTop &d, unsigned id, Word gen) {
     if (!mtDeferredEvents.empty()) d.mtDeferredEventsByWorker[id] = mtTakeDeferredEvents();
     if (id) team.done[id].value.store(gen, std::memory_order_release);
   };
+  auto waitForHost = [&] {
+    if (!id || team.skipUpdate) return true;
+    while (team.run.value.load(std::memory_order_acquire) < gen) {
+      if (d.mtStop.load(std::memory_order_acquire)) return false;
+      __builtin_ia32_pause();
+    }
+    return true;
+  };
   if (team.lookahead) {
-    issue(plan,id,gen,split,run,release,slack);
+    issue(plan,id,gen,split,run,release,slack,waitForHost);
   } else {
+    if (!waitForHost()) return;
     slack();
     unsigned cursor = plan.begin[id];
     auto execute = [&](unsigned end) {
@@ -223,6 +229,9 @@ extern "C" void __wrap__ZN7SSimTop7mtStartEv(SSimTop *d) {
   const char *batch = std::getenv("GSIM_DIFF_BATCH");
   const char *n = std::getenv("DIFFTEST_N");
   team.split = batch && !std::strcmp(batch, "1") && n && std::strtoull(n, nullptr, 10) > 1;
+  const char *preissue = std::getenv("GSIM_PREISSUE");
+  team.preissue = team.window == 2 && team.split && team.partial && team.lookahead &&
+                  team.rolling && preissue && !std::strcmp(preissue, "1");
   cpu_set_t cpus;
   if (sched_getaffinity(0, sizeof(cpus), &cpus) || CPU_COUNT(&cpus) != width) std::abort();
   d->mtThreads.reserve(width-1);
@@ -281,9 +290,9 @@ extern "C" void __wrap__ZN7SSimTop6stepMtEv(SSimTop *d) {
 #ifdef WAVE_TRACE
   trace(*d);
 #endif
-  // Only private next-state updates run during the host's reference work.
-  // The host reopens device/DPI issue on entry to the next step. Do not
-  // start a new update after the final display-dump frame.
+  // State banks and the proven host-independent cone may run while the
+  // host consumes the immutable packet. Devices, DPI and host port accesses
+  // stay behind team.run. Do not launch after the final display-dump frame.
   if (team.rolling && team.transferMoved && team.split && !team.closed) {
     launch(*d,steady,false);
     ++team.launched;
@@ -300,6 +309,16 @@ extern "C" void km_advance_state() {
 }
 extern "C" void km_reference_complete() {
   if (!team.inflight) return;
+#ifdef WAVE_TRACE
+  if (team.preissue) {
+    for (unsigned id = 1; id < width; ++id) {
+      if (team.frontGeneration[id].value.load(std::memory_order_acquire) == team.inflight) {
+        ++team.coveredDrains;
+        break;
+      }
+    }
+  }
+#endif
   for (unsigned id = 1; id < width; ++id) {
     if (team.state[id].value.load(std::memory_order_acquire) == team.inflight) {
       ++team.overlapped;
@@ -309,15 +328,19 @@ extern "C" void km_reference_complete() {
 }
 extern "C" void km_activity() {
   team.closed = true;
-  std::fprintf(stderr, "[schedule] issue=%u columns=%u partial=%u launched=%lu\n",
-               unsigned(team.lookahead),unsigned(team.distribute),unsigned(team.partial),team.launched);
+  std::fprintf(stderr, "[schedule] issue=%u columns=%u partial=%u launched=%lu preissue=%u front_ops=%u\n",
+               unsigned(team.lookahead),unsigned(team.distribute),unsigned(team.partial),team.launched,
+               unsigned(team.preissue), team.preissue ? frontCount : 0);
   unsigned outside = 0;
   if (team.split) for (unsigned i = 1; i < width; ++i) outside += steady.begin[i+1] - steady.tail[i];
   std::fprintf(stderr, "[wave] width=%u window=%u steps=%lu advanced=%lu fused_pairs=%lu drains_started=%lu overlapped=%lu outside_join=%lu\n",
       width, team.window, team.steps, team.steps * advanced, team.steps * fusedPairs, team.ahead, team.overlapped,
       outside * team.steps);
 #ifdef WAVE_TRACE
-  std::fprintf(stderr, "[trace] interleaved=%lu record_bytes=%zu\n", team.interleaved,
-      8 * sizeof(Word) + sizeof events + width * sizeof(Digest));
+  Word frontWork = 0;
+  for (auto &c : team.frontCompleted) frontWork += c.value.load(std::memory_order_acquire);
+  std::fprintf(stderr, "[trace] interleaved=%lu record_bytes=%zu before_host=%lu covered_drains=%lu\n",
+               team.interleaved, 8 * sizeof(Word) + sizeof events + width * sizeof(Digest),
+               frontWork, team.coveredDrains);
 #endif
 }

@@ -13,8 +13,9 @@ struct IssueSchedule {
 #include "issue_plan.inc"
 
 // Remote publications carry the full generation, even at plan changes.
-template<class Run, class Release, class Slack>
-void issue(const Plan &plan, unsigned id, Word gen, bool split, Run run, Release release, Slack slack) {
+template<class Run, class Release, class Slack, class HostGate>
+void issue(const Plan &plan, unsigned id, Word gen, bool split, Run run, Release release, Slack slack,
+           HostGate waitForHost) {
   const IssueSchedule &schedule = issue_schedule_for(plan);
   const unsigned base = plan.begin[id];
   const unsigned count = (split ? plan.tail[id] : plan.begin[id+1]) - base;
@@ -45,6 +46,43 @@ void issue(const Plan &plan, unsigned id, Word gen, bool split, Run run, Release
   auto finished = [&](unsigned at) {
     return (done[at >> 6] >> (at & 63)) & 1;
   };
+
+  // At a rolling entry the caller may still be consuming the previous
+  // cycle. Only run independent pure operations. Never block on a bank:
+  // a terminal host can stop the team without launching another step.
+  if (split && team.preissue && !team.skipUpdate && team.run.value.load(std::memory_order_acquire) < gen) {
+    Word candidates[] = {front[id][0], front[id][1]};
+    auto banksReady = [&](Word mask) {
+      if (mask & 1) return false;
+      while (mask) {
+        if (team.state[__builtin_ctzll(mask)].value.load(std::memory_order_acquire) < gen) return false;
+        mask &= mask - 1;
+      }
+      return true;
+    };
+    bool progress;
+    do {
+      progress = false;
+      for (unsigned k = 0; k < 2; ++k) {
+        for (Word bits = candidates[k]; bits; bits &= bits-1) {
+          if (team.run.value.load(std::memory_order_acquire) >= gen) goto host;
+          unsigned bit = __builtin_ctzll(bits), at = 64*k + bit;
+          if (!ready(at) || !banksReady(steady_state[base + at])) continue;
+          execute(at);
+          candidates[k] &= ~(Word{1} << bit);
+          progress = true;
+#ifdef WAVE_TRACE
+          if (team.run.value.load(std::memory_order_acquire) < gen) {
+            team.frontCompleted[id].value.fetch_add(1, std::memory_order_relaxed);
+            team.frontGeneration[id].value.store(gen, std::memory_order_release);
+          }
+#endif
+        }
+      }
+    } while (progress);
+  }
+host:
+  if (!waitForHost()) return;
 
   unsigned head = 0;
   while (head < count) {

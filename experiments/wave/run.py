@@ -24,11 +24,21 @@ image, nemu = checked(a['apps'][app]), checked(a['nemu'])
 group = Path('/sys/fs/cgroup'+Path('/proc/self/cgroup').read_text().split('::')[-1].strip())
 assert int((group/'memory.max').read_text()) <= 16*1024**3 and int((group/'memory.swap.max').read_text()) == 0
 rows = []
+controls = {}
+if mode == 'paired':
+    for label, option, name in [('S', '--schedule', 'schedule'), ('P', '--previous', 'wave')]:
+        if option not in sys.argv[7:]:
+            continue
+        folder = Path(sys.argv[sys.argv.index(option) + 1]).resolve()
+        meta = json.loads((folder/'build.json').read_text())
+        controls[label] = dict(path=str(folder/name), sha256=meta['sha'][name])
+        exes[label] = checked(controls[label])
 memory = group/'memory.current'
 sampled_peak = int(memory.read_text())
 
 
-def execute(tag, kind, w, n, batch=False, overlap=False, issue=True, columns=True, partial=True, roll=True, search=12):
+def execute(tag, kind, w, n, batch=False, overlap=False, issue=True, columns=True, partial=True, roll=True, search=12,
+            preissue=True):
     global sampled_peak
     wd = out / tag
     wd.mkdir()
@@ -38,6 +48,12 @@ def execute(tag, kind, w, n, batch=False, overlap=False, issue=True, columns=Tru
                GSIM_ISSUE=str(int(issue)), GSIM_COLUMNS=str(int(columns)),
                GSIM_STATE=str(int(partial)), GSIM_ROLL=str(int(roll)), GSIM_SEARCH=str(search),
                TMPDIR=str(wd),HOME=str(wd),PWD=str(wd))
+    active = kind in ('wave', 'check') and w == 2 and batch and issue and partial and roll and preissue
+    if kind == 'S':
+        env = {k:v for k,v in env.items() if k in ('GSIM_THREADS','GSIM_MT_EXECUTOR','GSIM_MT_CPU_AFFINITY',
+                                                    'TMPDIR','HOME','PWD')}
+    elif kind in ('wave', 'check'):
+        env['GSIM_PREISSUE'] = str(int(active))
     if n is not None:
         env['DIFFTEST_N'] = str(n)
     system = {k:v for k,v in os.environ.items() if not k.startswith(('GSIM_', 'DIFFTEST_'))}
@@ -70,7 +86,9 @@ def execute(tag, kind, w, n, batch=False, overlap=False, issue=True, columns=Tru
                pc=find(r'LIMIT at pc = (0x[0-9a-f]+)'),guest=number(r'instrCnt = ([\d,]+)'),
                cycles=number(r'cycleCnt = ([\d,]+)'),hz=cycles/wall)
     assert row['cycles'] == cycles and row['guest'] > 0
-    if kind != 'origin':
+    if kind == 'S':
+        assert number(r'\[schedule\] workers=(\d+)') == len(cpus)
+    if kind not in ('origin','S'):
         for k in ('n','instructions','packets','checks','fused','tail','queued_frames','queued_instructions','dispatches',
                   'max_frames','window','steps','advanced','fused_pairs','drains_started','overlapped','outside_join'):
             row[k] = number(r' '+k+r'=(\d+)')
@@ -91,7 +109,16 @@ def execute(tag, kind, w, n, batch=False, overlap=False, issue=True, columns=Tru
             assert row['fused_pairs'] == plan['fused']*row['steps']
             if batch:
                 assert row['outside_join'] > 0
+        if kind != 'P':
+            row['preissue'] = number(r' preissue=(\d+)')
+            row['front_ops'] = number(r' front_ops=(\d+)')
+            assert row['preissue'] == int(active)
+            assert row['front_ops'] == (plan['front_ops'] if active else 0)
         if kind == 'check':
+            row['before_host'] = number(r' before_host=(\d+)')
+            row['covered_drains'] = number(r' covered_drains=(\d+)')
+            assert row['covered_drains'] <= row['drains_started']
+            assert not active or (row['before_host'] > 0 and row['covered_drains'] > 0)
             row['record_bytes'] = number(r' record_bytes=(\d+)')
             row['interleaved'] = number(r' interleaved=(\d+)')
             assert w != 2 or row['interleaved'] > 0
@@ -146,6 +173,8 @@ elif mode == 'search':
         execute('k'+str(n),'wave',2,64,True,True,search=n)
 elif mode == 'paired':
     arms = {'A':('origin',0,None), 'B':('wave',2,64,True,True),
+            'S':('S',0,None), 'P':('P',2,64,True,True),
+            'R':('wave',2,64,True,True,True,True,True,True,12,False),
             'C':('wave',1,64,True,True), 'D':('wave',2,1,False,False),
             'U':('wave',2,64,True,True,False), 'V':('wave',1,64,True,True,False),
             'E':('wave',2,64,True,True,True,False), 'F':('wave',1,64,True,True,True,False),
@@ -163,5 +192,6 @@ elif mode == 'time':
         execute(*job)
 else:
     raise ValueError(mode)
-summary = dict(build=str(build),cpus=cpus,cycles=cycles,mode=mode,rows=rows,sampled_peak_bytes=sampled_peak)
+summary = dict(build=str(build),cpus=cpus,cycles=cycles,mode=mode,rows=rows,sampled_peak_bytes=sampled_peak,
+               controls=controls)
 (out/'results.json').write_text(json.dumps(summary,indent=2))

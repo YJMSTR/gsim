@@ -11,6 +11,7 @@ from priority import distribute
 from columns import extract
 from forward import cut, contract, codelets
 import state_deps
+import prefix
 from issue import emit as emit_issue
 
 
@@ -142,13 +143,19 @@ def build(a, out, horizon, penalty):
     writers_by_field, reads_by_task = {}, [[] for _ in order]
     outputs = [0]*n
     real_writers, port_reads = set(), defaultdict(set)
-    ports = set(re.findall(rb'\bset_([\w$]+)\(', checked(a['header']).read_bytes()))
+    header = checked(a['header']).read_bytes()
+    ports = set(re.findall(rb'\bset_([\w$]+)\(', header))
+    accessors = ports | set(re.findall(rb'\bget_([\w$]+)\(', header))
+    del header
+    host_users = {t for t, locks in enumerate(g['locks']) if 'opaque_call' in locks}
     with checked(a['objects_map']).open('rb') as fp:
         for line in fp:
             name, *uses = line.split()
             writers = {int(x[:-1]) for x in uses if x[-1:] == b'W'}
             readers = {int(x[:-1]) for x in uses if x[-1:] == b'R'}
             assert len(writers) <= 1
+            if name in accessors:
+                host_users.update(readers | writers)
             if name.startswith((b'mtRegisterSrcW', b'mtRegisterDstW')):
                 assert not (writers if name.startswith(b'mtRegisterSrc') else readers)
                 field = name[14:]
@@ -226,6 +233,10 @@ def build(a, out, horizon, penalty):
     carried = codelets(a,out,groups,early,writers_by_field,width,load,checked)
     sources['pairs'] = out/'pairs.cpp'
     groups.sort(key=lambda g:g[0] in leaves)
+    # Only a pure closed subset of the next wave is permitted before
+    # host entry; a port getter counts as an external reader as well.
+    forbidden = blocked | set(roots) | host_users | early | leaves
+    ready_front = prefix.select(groups, deps, forbidden)
     stats = dict(width=width, tasks=n, advance=len(early), staging_writers=len(staging), penalty=penalty,
                  columns=columns, input_edges=len(removed),
                  horizon=horizon, internal_edges=sum(len(pred[t]) for t in early),
@@ -254,7 +265,11 @@ def build(a, out, horizon, penalty):
         for name, units, edges in [('cold', [[t] for t in order], pred),
                                    ('prime', [[t] for t in order if t in early], pred),
                                    ('steady', groups, deps)]:
-            emit_issue(out, name, units, edges, owner, set(effects['diagnostics']))
+            front_count = emit_issue(out, name, units, edges, owner, set(effects['diagnostics']), ready_front)
+            if name == 'steady':
+                stats['front_candidates'] = len(ready_front)
+                stats['front_ops'] = front_count
+                assert 0 < front_count <= len(ready_front)
             lanes_out = [[] for _ in lanes]
             pos, required, publish = {}, {}, set()
             clock = [[0] * width for _ in lanes]

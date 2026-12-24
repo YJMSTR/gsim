@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Fail-closed statistics for one run.py paired-results directory."""
+import hashlib
 import itertools
 import json
 import math
@@ -14,7 +15,8 @@ WAVE_FIELDS = (
     'window', 'steps', 'advanced', 'fused_pairs', 'drains_started',
     'overlapped', 'outside_join', 'issue', 'columns', 'partial', 'launched',
 )
-TRACE_FIELDS = {'record_bytes', 'interleaved', 'equal_frames', 'trace', 'trace_path'}
+TRACE_FIELDS = {'record_bytes', 'interleaved', 'equal_frames', 'trace', 'trace_path',
+                'before_host', 'covered_drains'}
 
 
 def require(condition, message):
@@ -72,8 +74,10 @@ def validate_arm(root, row, summary, plan, frozen):
     expected = ['-i', frozen['apps'][app]['path'], '--diff', frozen['nemu']['path'],
                 '-b', '0', '-e', '0', '-C', str(cycles)]
     require(argv[1:] == expected, f'{tag}: workload arguments')
-    executable = Path(frozen['origin']['path'] if label == 'A'
-                      else Path(summary['build']) / 'wave')
+    if label in ('S', 'P'):
+        executable = Path(summary['controls'][label]['path'])
+    else:
+        executable = Path(frozen['origin']['path'] if label == 'A' else Path(summary['build']) / 'wave')
     require(Path(argv[0]) == executable, f'{tag}: wrong executable')
     for key in ('TMPDIR', 'HOME', 'PWD'):
         require(Path(env[key]) == folder, f'{tag}: {key} path')
@@ -90,8 +94,8 @@ def validate_arm(root, row, summary, plan, frozen):
     require(one(r'The image is (.+)$', text, tag) == argv[2], f'{tag}: image log path')
     require(one(r'The reference model is (.+)$', text, tag) == argv[4],
             f'{tag}: reference log path')
-    require(one(r'^(?:emu|wave) compiled at .+$', text, tag).startswith(
-        'emu ' if label == 'A' else 'wave '), f'{tag}: executable log identity')
+    require(one(r'^(?:emu|wave|schedule) compiled at .+$', text, tag).startswith(
+        executable.name + ' '), f'{tag}: executable log identity')
 
     require(row['app'] == app and type(row['rc']) is int and row['rc'] == 0,
             f'{tag}: app/rc')
@@ -113,6 +117,11 @@ def validate_arm(root, row, summary, plan, frozen):
             math.isclose(row['hz'], cycles / wall, rel_tol=1e-12, abs_tol=0.0),
             f'{tag}: hz')
 
+    if label == 'S':
+        require(not set(env).intersection({'GSIM_WAVE', 'DIFFTEST_N', 'GSIM_DIFF_BATCH'}) and
+                not any(field in row for field in WAVE_FIELDS) and
+                log_int('workers', text, tag) == len(cpus), f'{tag}: midterm control')
+        return
     if label == 'A':
         require(env.get('GSIM_WAVE') == '0' and env.get('GSIM_OVERLAP') == '0' and
                 env.get('GSIM_DIFF_BATCH') == '0' and 'DIFFTEST_N' not in env and
@@ -152,7 +161,14 @@ def validate_arm(root, row, summary, plan, frozen):
         require(width == 1 and not any(values[key] for key in
                 ('steps', 'advanced', 'fused_pairs', 'outside_join')),
                 f'{tag}: serial counters')
-    if label == 'B':
+    if label != 'P':
+        active = integer(row['preissue'], f'{tag}: preissue')
+        require(active in (0, 1) and active == log_int('preissue', text, tag) and
+                str(active) == env['GSIM_PREISSUE'] and row['front_ops'] == log_int('front_ops', text, tag)
+                == active * plan['front_ops'], f'{tag}: preissue configuration')
+        if label in ('R', 'C', 'B'):
+            require(active == int(label == 'B'), f'{tag}: host cone enabled on wrong arm')
+    if label in ('B', 'R', 'P'):
         require(n == 64 and width == 2 and env['GSIM_OVERLAP'] == '1' and
                 env['GSIM_DIFF_BATCH'] == '1' and values['fused_pairs'] > 0 and
                 values['advanced'] > 0 and values['outside_join'] > 0 and
@@ -235,6 +251,13 @@ def analyze(directory, arm_string):
     frozen = load(Path(__file__).resolve().parents[3] / 'evidence/frozen.json')
     require(app in frozen['apps'], 'unknown app')
     plan = load(Path(summary['build']) / 'plan.json')
+    for label in set(arm_string) & {'S', 'P'}:
+        meta = summary['controls'][label]
+        file = Path(meta['path'])
+        name = 'schedule' if label == 'S' else 'wave'
+        require(file.name == name and file != Path(summary['build'])/'wave' and
+                hashlib.sha256(file.read_bytes()).hexdigest() == meta['sha256']
+                == load(file.parent/'build.json')['sha'][name], f'{label}: control binary changed')
     for row in flat:
         validate_arm(root, row, summary, plan, frozen)
     for field in ('app', 'rc', 'guest', 'cycles', 'pc'):
