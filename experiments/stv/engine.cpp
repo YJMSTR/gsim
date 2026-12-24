@@ -1,6 +1,6 @@
 #include "SimTop.h"
 #include <algorithm>
-#include <array>
+#include <sys/socket.h>
 #include <cerrno>
 #include <ctime>
 #include <dirent.h>
@@ -21,6 +21,9 @@ struct Dep {uint16_t worker,ticket;};
 struct Node {uint16_t task;uint8_t horizon,mask,publish,fused,count;Dep wait[3];};
 struct Lane {const Node* items; unsigned count;};
 #include "plan.inc"
+#if STV_PHASE>=2
+#include "vectors.inc"
+#endif
 static_assert(ModelSize==sizeof(Model));
 static_assert(Width==Model::kMtWorkerCount && Tasks==Model::kMtBubbleTaskCount);
 static_assert(std::atomic<U>::is_always_lock_free);
@@ -35,6 +38,7 @@ namespace {
 struct alignas(64) Ticket {std::atomic<U> v{0};};
 struct alignas(64) Stats {
   U forecast[3]{},reuse=0,reject=0,fused=0,chained=0,main=0;
+  U dual=0,vector=0;
 };
 struct Image {
   U tag[Zones];
@@ -53,6 +57,10 @@ struct Context {
   unsigned workers=1,window=1,slot=0;
   U base=0,span=0,begin=0,stop=0;
   bool running=false,stock=false,diagnostic=false;
+  bool dual=false,simd=false;
+  unsigned first=0,local=1;
+  void *arena=nullptr;
+  size_t bytes=0;
   std::unique_ptr<Model> scratch[4];
 } engine;
 inline U stamp(){timespec ts{};clock_gettime(CLOCK_MONOTONIC,&ts);return U(ts.tv_sec)*1000000000+ts.tv_nsec;}
@@ -117,18 +125,35 @@ void complete(Model& d){
 }
 
 void execute(const Node& item,unsigned id,U gen,Stats& stats){
-  Model &d=*engine.top[0];
-  if(item.horizon)forwardOne(d,*engine.scratch[id],0,gen,item,stats);
-  else {
-    if(!retire(d,0,item.task,gen,stats))invoke(d,item.task);
-    ++stats.main;
+  unsigned active=item.mask,t=item.task;
+  if(item.horizon){
+    for(unsigned k=0;k<2;++k)if(active&(1u<<k))forwardOne(*engine.top[k],*engine.scratch[id],k,gen,item,stats);
+    return;
+  }
+  stats.main+=__builtin_popcount(active);
+  stats.dual+=active==3;
+  if(engine.window>1 && regions[t].index>=0)
+    for(unsigned k=0;k<2;++k)if((active&(1u<<k))&&retire(*engine.top[k],k,t,gen,stats))active^=1u<<k;
+#if STV_PHASE>=2
+  if(active==3 && engine.simd && pairFns[t]){
+    pairFns[t](engine.top[0],engine.top[1]);++stats.vector;return;
+  }
+#endif
+  // Effect nodes have a single lane and are pinned to that instance's
+  // process. No thread follows a foreign device, callback or library pointer.
+  if(item.mask!=3){
+    check(item.mask==(1u<<engine.slot));
+    if(active)invoke(*engine.top[engine.slot],t);
+  }else{
+    for(unsigned k=0;k<2;++k)if(active&(1u<<k))((*engine.top[k]).*jobs[t])();
+    check(mtDeferredEvents.empty());
   }
 }
 
 void work(unsigned id,U gen){
   Fabric& f=*engine.bus;
-  Model &d=*engine.top[0];
-  for(unsigned b=id;b<Width;b+=engine.workers)(d.*updates[b])();
+  Model &d=*engine.top[engine.slot];
+  for(unsigned b=id-engine.first;b<Width;b+=engine.local)(d.*updates[b])();
   publish(f.state[id],gen);
   for(unsigned j=0;j<engine.workers;++j)if(j!=id)wait(f.state[j],gen);
   Stats& stats=f.stats[id];auto lane=engine.lanes[id];auto epoch=gen<<32;
@@ -156,17 +181,49 @@ void service(Model *model,unsigned id){
   }
 }
 
+// The peer maps distinct objects, never the caller's NEMU, devices or
+// unshared stack. All replicated objects are built by their owning process.
+// Only scalar and array data are accessed by the other process.
+void attach(Model *&d){
+  int fd=std::stoi(getenv("STV_SHARED"));int sock=std::stoi(getenv("STV_MEET"));
+  unsigned k=engine.slot;
+  check(k<2 && engine.workers==4);
+  constexpr size_t offset=(sizeof(Fabric)+alignof(Model)-1)&~(alignof(Model)-1);
+  engine.bytes=offset+sizeof(Model)*2;
+  char msg=1;
+  auto send_ready=[&]{check(send(sock,&msg,1,MSG_NOSIGNAL)==1);};
+  auto receive=[&]{check(recv(sock,&msg,1,0)==1 && msg==1);};
+  if(!k)check(ftruncate(fd,engine.bytes)==0);else receive();
+  engine.arena=mmap(nullptr,engine.bytes,PROT_READ|PROT_WRITE,MAP_SHARED,fd,0);
+  check(engine.arena!=MAP_FAILED);close(fd);
+  engine.bus=static_cast<Fabric*>(engine.arena);
+  if(!k){new(engine.bus) Fabric{};send_ready();}
+  auto *bytes=static_cast<Byte*>(engine.arena)+offset;
+  for(unsigned i=0;i<2;++i)engine.top[i]=reinterpret_cast<Model*>(bytes+sizeof(Model)*i);
+  auto *copy=new(engine.top[k]) Model;
+  auto begin=reinterpret_cast<Byte*>(&d->mtRegisterSrcW0)-ptr(*d);
+  auto end=reinterpret_cast<Byte*>(&d->_var_end)-ptr(*d);
+  std::memcpy(ptr(*copy)+begin,ptr(*d)+begin,end-begin);
+  copy->cycles=d->cycles;copy->LOG_START=d->LOG_START;copy->LOG_END=d->LOG_END;
+  delete d;d=copy;
+  send_ready();receive();close(sock);
+  engine.first=2*k;engine.local=2;
+}
+
 void start(Model *&d){
   check(!d->mtBubbleProfile && !d->reset && !d->mtGeneration.load());
   if(engine.stock){
     check(setenv("GSIM_PHYSICAL","4",1)==0);old_start(d);return;
   }
-  engine.bus=new Fabric{};
-  engine.top[0]=d;
-  engine.lanes=schedule(engine.workers,engine.window,false);
-  for(unsigned k=0;k<engine.workers;++k)if(engine.window>1)engine.scratch[k]=std::make_unique<Model>();
-  for(unsigned k=1;k<engine.workers;++k)d->mtThreads.emplace_back(service,d,k);
-  while(unsigned(d->mtReadyWorkers.load(std::memory_order_acquire))+1<engine.workers)__builtin_ia32_pause();
+  if(engine.dual)attach(d);
+  else{check(!engine.slot);engine.bus=new Fabric{};engine.top[0]=d;engine.local=engine.workers;}
+  engine.lanes=schedule(engine.workers,engine.window,engine.dual);
+  for(unsigned j=0;j<engine.local;++j){
+    unsigned k=engine.first+j;
+    if(engine.window>1)engine.scratch[k]=std::make_unique<Model>();
+    if(j)d->mtThreads.emplace_back(service,d,k);
+  }
+  while(unsigned(d->mtReadyWorkers.load(std::memory_order_acquire))+1<engine.local)__builtin_ia32_pause();
 }
 
 // A one-thread, quiescent pre-window checkpoint. The parent never runs
@@ -190,6 +247,7 @@ void checkpoint(Model *&d){
     check(freopen("emu.log","wx",stdout));check(dup2(1,2)==2);
     engine.running=true;engine.stock=!strcmp(mode,"stock");engine.diagnostic=audit;
     engine.workers=n;engine.window=window;engine.slot=instance;
+    engine.simd=!strcmp(mode,"simd");engine.dual=engine.simd || !strcmp(mode,"shared");
     if(audit)trace_begin();
     start(d);engine.begin=stamp();return;
   }
@@ -208,11 +266,13 @@ void stv_release(Model *d){
   FILE *file=fopen("stats.tsv","wx");check(file);
   fprintf(file,"time %lu %lu %lu %lu\n",engine.begin,engine.stop,d->cycles,engine.span);
   if(engine.bus){
-    for(unsigned k=0;k<engine.workers;++k){const auto &s=engine.bus->stats[k];
-      fprintf(file,"worker %u %lu %lu %lu %lu %lu %lu %lu\n",k,s.main,s.forecast[1],s.forecast[2],s.chained,s.fused,s.reuse,s.reject);
+    for(unsigned k=engine.first;k<engine.first+engine.local;++k){const auto &s=engine.bus->stats[k];
+      fprintf(file,"worker %u %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",k,s.main,s.forecast[1],s.forecast[2],s.chained,s.fused,s.reuse,s.reject,s.dual,s.vector);
     }
   }
-  check(!fclose(file));delete d;delete engine.bus;
+  check(!fclose(file));
+  if(engine.dual){d->~SSimTop();check(munmap(engine.arena,engine.bytes)==0);}
+  else {delete d;delete engine.bus;}
 }
 extern "C" void __wrap__ZN7SSimTop7mtStartEv(Model*){}
 extern "C" void __wrap__ZN7SSimTop6stepMtEv(Model *d){
@@ -226,8 +286,8 @@ extern "C" void __wrap__ZN7SSimTop6stepMtEv(Model *d){
   if(engine.stock)old_step(d);
   else {
     U gen=d->mtGeneration.fetch_add(1,std::memory_order_release)+1;
-    work(0,gen);
-    for(unsigned k=1;k<engine.workers;++k)wait(engine.bus->done[k],gen);
+    work(engine.first,gen);
+    for(unsigned k=0;k<engine.workers;++k)if(k!=engine.first)wait(engine.bus->done[k],gen);
     complete(*d);
   }
   if(engine.diagnostic)trace_end(d);

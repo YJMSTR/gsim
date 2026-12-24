@@ -50,12 +50,17 @@ def build(bind,phase):
     cs=DT/'src/test/csrc'
     sources={'engine':SRC/'engine.cpp','observer':OUT/'observer.cpp','off':OUT/'off.cpp',
              'gsim':cs/'gsim/gsim.cpp','difftest':cs/'difftest/difftest.cpp','emu':cs/'emu/emu.cpp'}
+    vector_objs=[]
+    if phase>=2:
+        from lanes import vectors
+        vector_objs=vectors(bind,bind.parent/'lower/units')
     with ThreadPoolExecutor(3)as pool:
         jobs=[pool.submit(run,k,[*flags,'-DSTV_PHASE='+str(phase),'-c',source,'-o',OUT/(k+'.o')]) for k,source in sources.items()]
         for job in jobs:job.result()
     objs=[OUT/Path(p).name if Path(p).stem in sources else Path(p) for p in A['objects']]
     assert len(objs)==len(set(objs))
     ld=['clang++-23','-pthread','-Wl,--wrap=_ZN7SSimTop7mtStartEv','-Wl,--wrap=_ZN7SSimTop6stepMtEv',OUT/'stock.o',OUT/'engine.o']
+    ld+=vector_objs
     for exe in ('check','native'):
         instrument=[OUT/'observer.o',*['-Wl,--wrap='+name for name in ['_Z14difftest_nstepib',*calls]]]if exe=='check'else [OUT/'off.o']
         run('link-'+exe,[*ld,*instrument,*objs,*A['link'],OUT/exe])
