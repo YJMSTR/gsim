@@ -20,7 +20,8 @@ def emit(f):
     effects=[v for v in order if set(g['locks'][v]) & {'non_normal','opaque_call'}]
     for u,v in zip(effects,effects[1:]):pred[v].add(u)
     assert all(rank[u]<rank[v] for v in order for u in pred[v])
-    print('using Fn=void (SSimTop::*)();struct Dep{unsigned short worker,ticket;};struct Item{Fn fn;Dep wait[3];unsigned short logical;unsigned char waits,publish;};struct Plan{const Item *items;unsigned count;};',file=f)
+    print('using Fn=void (SSimTop::*)();struct Dep{unsigned short worker,ticket;};struct Item{Fn fn;Dep wait[3];unsigned short logical;unsigned char waits,publish;};struct Plan{const Item *items;unsigned count,prefix;};',file=f)
+    sizes={}
     print('static const Fn updates[]={'+','.join('&SSimTop::mtUpdateStateW'+str(i)for i in range(len(lanes)))+'};',file=f)
     for w in range(1,5):
         # One logical worker always maps to the same physical worker. Hold
@@ -34,6 +35,14 @@ def emit(f):
                     seen[c][j]=pos[v];wait[t][j]=v
             pub.update(wait[t].values())
         for i,row in enumerate(rows):
+            # A prefix has no incoming cross-worker edge, host port, call,
+            # monitor, or ordered effect. The state barrier still applies.
+            prefix=[]
+            for t in row:
+                if not i or wait[t] or set(g['locks'][t]) & {'port','pin','opaque_call','non_normal'}:break
+                prefix.append(t)
+            sizes[w,i]=len(prefix)
+            print('prefix',w,i,prefix,flush=True)
             print(f'static const Item list{w}_{i}[]={{',file=f)
             for t in row:
                 items=','.join('{%d,%d}'%(c,pos[u])for c,u in sorted(wait[t].items()))
@@ -41,7 +50,7 @@ def emit(f):
             print('};',file=f)
         print(w,list(map(len,rows)),len(pub),sum(map(len,wait)),flush=True)
     print('static const Plan plans[][4]={',file=f)
-    for w in range(1,5):print('{'+','.join('{list%d_%d,unsigned(sizeof(list%d_%d)/sizeof(Item))}'%(w,i,w,i)for i in range(w))+'},',file=f)
+    for w in range(1,5):print('{'+','.join('{list%d_%d,unsigned(sizeof(list%d_%d)/sizeof(Item)),%d}'%(w,i,w,i,sizes[w,i])for i in range(w))+'},',file=f)
     print('};',file=f)
 
 def run(name,cmd):

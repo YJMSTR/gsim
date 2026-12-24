@@ -17,8 +17,8 @@ exe=Path(sys.argv[1]).resolve()
 cycles=int(sys.argv[2]);action=sys.argv[3];reverse=len(sys.argv)>4
 apps=['coremark','microbench'];procs={};rows=[]
 if reverse:apps.reverse()
-if action in ('sample','pipeline','batch','control'):
-    modes=[(apps[0],4,1 if action=='control'else 64,int(action in ('pipeline','batch')))]
+if action in ('sample','pipeline','batch','ahead','control'):
+    modes=[(apps[0],4,1 if action=='control'else 64,int(action in ('pipeline','batch','ahead')))]
 elif action in ('serial','parallel','pool','queue'):
     width={'serial':4,'parallel':2,'pool':1,'queue':4}[action]
     modes=[(a,width,1,0)for a in apps*(2 if action in ('pool','queue') else 1)]
@@ -30,7 +30,8 @@ for app,workers,n,pipe in modes:
     wd=out/(app if len(jobs)<2 else app+'-2');wd.mkdir()
     cmd=[str(exe),'-i',setup['apps'][app]['path'],'--diff',setup['nemu']['path'],'-b','0','-e','0','-C',str(cycles)]
     env=dict(GSIM_THREADS='48',GSIM_PHYSICAL=str(workers),GSIM_MT_EXECUTOR='dense',GSIM_MT_CPU_AFFINITY='off',DIFFTEST_N=str(n),GSIM_OVERLAP=str(pipe),TMPDIR=str(wd),HOME=str(wd),PWD=str(wd))
-    env['GSIM_DIFF_BATCH']=str(int(action=='batch'))
+    env['GSIM_DIFF_BATCH']=str(int(action in ('batch','ahead')))
+    env['GSIM_EARLY_BODY']=str(int(action=='ahead'))
     jobs.append(dict(cmd=cmd,app=app,workers=workers,n=n,pipeline=pipe,wd=str(wd),env=env))
 (out/'commands.json').write_text(json.dumps(jobs,indent=2))
 start=time.monotonic_ns()
@@ -56,7 +57,10 @@ for r in rows:
     for k in ('instructions','packets','checks','fused','tail','initiated','helper_state_ready_before_next_step'):
         r[k]=int(find(' '+k+r'=(\d+)'))
     assert r['instructions']>0 and r['checks']>0 and (r['n']!=1 or r['checks']==r['packets'])
-    if action=='batch':
+    if action=='ahead':
+        r['windows']=int(find(r' windows=(\d+)'))
+        r['pure_tasks']=int(find(r' pure_tasks=(\d+)'))
+    if action in ('batch','ahead'):
         for k in ('dispatches','queued_frames','queued_instructions','max_frames'):
             r[k]=int(find(' '+k+r'=(\d+)'))
         assert r['queued_instructions']>0 and r['max_frames']>1
