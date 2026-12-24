@@ -137,6 +137,14 @@ def generate(bind,d,phase):
         put('};\nstatic constexpr Region regions[]={')
         for t in range(N):put('{'+','.join(map(str,desc.get(t,[-1,0,0,0,0,0])))+'},')
         put('};')
+        # A missing entry means no combinational fanin in the private plane.
+        # Never infer a same-time edge from a register dependency.
+        links=[];offsets=[0]
+        for t in sorted(layers[1]):
+            incoming={desc[u][0]for _,_,_,u,delayed in rows[t]['inputs']if not delayed}
+            links.extend(sorted(incoming));offsets.append(len(links))
+        put('static constexpr unsigned fanins[]={'+','.join(map(str,links))+'};')
+        put('static constexpr unsigned fanindex[]={'+','.join(map(str,offsets))+'};')
         shapes=[(4,1,False),(4,2,False),(4,3,False),(2,1,False)]
         if phase>=2:shapes.extend([(4,1,True),(4,3,True)])
         for cpu,window,dual in shapes:

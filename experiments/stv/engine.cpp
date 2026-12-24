@@ -39,9 +39,12 @@ struct alignas(64) Ticket {std::atomic<U> v{0};};
 struct alignas(64) Stats {
   U forecast[3]{},reuse=0,reject=0,fused=0,chained=0,main=0;
   U dual=0,vector=0;
+  U masks[4]{},detectBytes=0,propagated=0,outputChanges=0,skipped=0;
+  U detectNs=0,propagateNs=0,carryNs=0;
 };
 struct Image {
   U tag[Zones];
+  Byte changed[Zones];
   Byte input[Keys];
   Byte result[Payload];
 };
@@ -58,6 +61,7 @@ struct Context {
   U base=0,span=0,begin=0,stop=0;
   bool running=false,stock=false,diagnostic=false;
   bool dual=false,simd=false;
+  bool track=false,sparse=false;
   unsigned first=0,local=1;
   void *arena=nullptr;
   size_t bytes=0;
@@ -91,6 +95,74 @@ void forwardOne(Model& d,Model& tmp,unsigned instance,U gen,const Node& node,Sta
   next.tag[r.index]=gen+h;
   ++stats.forecast[h];
   stats.chained+=r.start<r.outputs && ranges[r.start].delay==0;
+}
+
+// Pull one activity bit per instance. External register inputs and the
+// hold values of conditional assignments are checked locally. For internal
+// wires the producing region's versioned bit covers every consumer.
+unsigned activeMask(unsigned t,unsigned h,U gen,Stats& stats){
+  auto &r=regions[t];unsigned active=0;
+  U a=engine.diagnostic?stamp():0;
+  for(unsigned k=0;k<2;++k){
+    auto &planes=engine.bus->planes[k];
+    auto &prior=planes[(gen+h-1)%engine.window];
+    auto *base=ptr(*engine.top[k]);
+    bool changed=prior.tag[r.index]!=gen+h-1;
+    for(unsigned i=r.start;!changed && i<r.end;++i){
+      auto &s=ranges[i];if(!s.delay)continue;
+      const Byte *value=h==1?base+s.producer:prior.result+s.slot;
+      stats.detectBytes+=s.n;
+      changed=std::memcmp(value,prior.input+s.key,s.n)!=0;
+    }
+    if(changed)active|=1u<<k;
+  }
+  if(engine.diagnostic){U now=stamp();stats.detectNs+=now-a;a=now;}
+  for(unsigned k=0;k<2;++k){
+    if(active&(1u<<k))continue;
+    auto &next=engine.bus->planes[k][(gen+h)%engine.window];
+    for(unsigned i=fanindex[r.index];i<fanindex[r.index+1];++i){
+      ++stats.propagated;
+      unsigned parent=fanins[i];
+      check(next.tag[parent]==gen+h);
+      if(next.changed[parent]){active|=1u<<k;break;}
+    }
+  }
+  if(engine.diagnostic)stats.propagateNs+=stamp()-a;
+  ++stats.masks[active];return active;
+}
+
+void eventStep(unsigned id,U gen,const Node& item,Stats& stats){
+  auto &r=regions[item.task];unsigned h=item.horizon;
+  const U epoch=gen+h;
+  auto &planes=engine.bus->planes;
+  auto v=epoch%engine.window;
+  const bool earlier=planes[0][v].tag[r.index]==epoch;
+  check(earlier==(planes[1][v].tag[r.index]==epoch));
+  if(earlier)return;
+  unsigned active=activeMask(item.task,h,gen,stats);
+  for(unsigned k=0;k<2;++k){
+    auto &now=planes[k][v];auto &prev=planes[k][(epoch-1)%engine.window];
+    if(engine.sparse && !(active&(1u<<k))){
+      U start=engine.diagnostic?stamp():0;
+      std::memcpy(now.input+r.key,prev.input+r.key,r.size);
+      for(unsigned i=r.outputs;i<r.end;++i){
+        auto &s=ranges[i];std::memcpy(now.result+s.slot,prev.result+s.slot,s.n);
+      }
+      now.changed[r.index]=0;now.tag[r.index]=epoch;++stats.skipped;
+      if(engine.diagnostic)stats.carryNs+=stamp()-start;
+    }else{
+      forwardOne(*engine.top[k],*engine.scratch[id],k,gen,item,stats);
+      U start=engine.diagnostic?stamp():0;
+      bool changed=prev.tag[r.index]!=epoch-1;
+      for(unsigned i=r.outputs;!changed && i<r.end;++i){
+        auto &s=ranges[i];changed=std::memcmp(now.result+s.slot,prev.result+s.slot,s.n)!=0;
+      }
+      // In detection-only mode, an unchanged mask must be an actual hit.
+      check(!changed || (active&(1u<<k)));
+      now.changed[r.index]=changed;stats.outputChanges+=changed;
+      if(engine.diagnostic)stats.propagateNs+=stamp()-start;
+    }
+  }
 }
 
 // Validate at the original dependency-ready point, before writing *anything*.
@@ -127,6 +199,7 @@ void complete(Model& d){
 void execute(const Node& item,unsigned id,U gen,Stats& stats){
   unsigned active=item.mask,t=item.task;
   if(item.horizon){
+    if(engine.track){eventStep(id,gen,item,stats);return;}
     for(unsigned k=0;k<2;++k)if(active&(1u<<k))forwardOne(*engine.top[k],*engine.scratch[id],k,gen,item,stats);
     return;
   }
@@ -247,7 +320,9 @@ void checkpoint(Model *&d){
     check(freopen("emu.log","wx",stdout));check(dup2(1,2)==2);
     engine.running=true;engine.stock=!strcmp(mode,"stock");engine.diagnostic=audit;
     engine.workers=n;engine.window=window;engine.slot=instance;
-    engine.simd=!strcmp(mode,"simd");engine.dual=engine.simd || !strcmp(mode,"shared");
+    engine.sparse=!strcmp(mode,"sparse");engine.track=engine.sparse || !strcmp(mode,"detect");
+    engine.simd=engine.track || !strcmp(mode,"simd");engine.dual=engine.simd || !strcmp(mode,"shared");
+    check(!engine.track || window==3);
     if(audit)trace_begin();
     start(d);engine.begin=stamp();return;
   }
@@ -268,6 +343,9 @@ void stv_release(Model *d){
   if(engine.bus){
     for(unsigned k=engine.first;k<engine.first+engine.local;++k){const auto &s=engine.bus->stats[k];
       fprintf(file,"worker %u %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",k,s.main,s.forecast[1],s.forecast[2],s.chained,s.fused,s.reuse,s.reject,s.dual,s.vector);
+      if(engine.track)fprintf(file,"mask %u %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu %lu\n",k,
+          s.masks[0],s.masks[1],s.masks[2],s.masks[3],s.detectBytes,s.propagated,s.outputChanges,s.skipped,
+          s.detectNs,s.propagateNs,s.carryNs);
     }
   }
   check(!fclose(file));

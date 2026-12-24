@@ -45,8 +45,10 @@ def verify(row,diagnostic,calllist,n):
     stats=(d/'stats.tsv').read_text().splitlines();begin,end,steps,span=map(int,stats[0].split()[1:]);assert span==SPAN and steps==WARM+SPAN+104,steps
     totals=Counter()
     for line in stats[1:]:
-        kind,worker,*values=line.split();assert kind=='worker'
-        totals.update(dict(zip(('main','forward1','forward2','intra','fused','promoted','rejected','dual','vector'),map(int,values),strict=True)))
+        kind,worker,*values=line.split();assert kind in ('worker','mask')
+        keys=('main','forward1','forward2','intra','fused','promoted','rejected','dual','vector') if kind=='worker' else (
+            'idle','only0','only1','both','detect_bytes','propagate_edges','changed','skipped','detect_ns','propagate_ns','carry_ns')
+        totals.update(dict(zip(keys,map(int,values),strict=True)))
     row.update(counts=dict(totals),model_steps=steps,window_start=begin,window_end=end,elapsed=(end-begin)*1e-9,wall=(row['finished']-row['issued'])*1e-9)
     fields={x:int(re.search(r' '+x+r'=(\d+)',text)[1])for x in ('instructions','packets','checks','fused','tail')}
     assert fields['instructions'] and fields['checks'] and (n!=1 or fields['checks']>=fields['packets'])
@@ -78,7 +80,7 @@ def compare(row,ref,calls):
 
 def run_group(parents,key,mode,w,cpu,audit,calls,n,expected):
     rows=[];first=time.monotonic_ns();parallel=mode not in ('base','stock','time')
-    shared=mode in ('shared','simd')
+    shared=mode in ('shared','simd','sparse','detect')
     for idx,p in enumerate(parents):
         p.issue(key,mode,w,cpu,idx if shared else 0,audit)
         if not parallel:rows.append(p.finish())
@@ -95,7 +97,12 @@ def run_group(parents,key,mode,w,cpu,audit,calls,n,expected):
         elapsed=(max(r['window_end']for r in rows)-min(r['window_start']for r in rows))*1e-9
     if not mode=='stock':assert counts['main']==len(rows)*N*(SPAN+4)
     if shared:assert counts['dual']==(N-len(EXTERNAL|DIAGNOSTIC))*(SPAN+4)
-    if mode=='simd':assert counts['vector']>0
+    if mode in ('simd','sparse','detect'):assert counts['vector']>0
+    if mode in ('sparse','detect'):
+        masks=sum(counts[x]for x in ('idle','only0','only1','both'))
+        assert masks*2==counts['forward1']+counts['forward2']+counts['skipped']
+        assert counts['skipped']==(counts['idle']*2+counts['only0']+counts['only1']if mode=='sparse'else 0)
+        assert counts['only0']+counts['only1'] and counts['propagate_edges']
     batch=dict(label=key,mode=mode,window=w,elapsed=elapsed,wall=(last-first)*1e-9,rows=rows,counts=dict(counts))
     save(OUT/(key+'.json'),batch)
     print(key,round(batch['elapsed'],5),rows[0]['endpoint'],rows[0]['counts'],flush=True)
@@ -113,6 +120,8 @@ def experiment(path,kind,n,gate):
     if build['phase']>=2:
         apps=('coremark','microbench')
         modes=[('stock',1,4),('base',1,4),('separate',1,2),('shared',1,4),('simd',1,4)]
+    if build['phase']==3:
+        modes=[('stock',1,4),('simd',3,4),('detect',3,4),('sparse',3,4)]
     episodes=[]
     with contextlib.ExitStack()as scope:
         parents=[];share=os.memfd_create('stv-rtl');scope.callback(os.close,share)
