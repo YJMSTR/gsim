@@ -10,16 +10,18 @@
 #ifdef WAVE_TRACE
 #include "observe.inc"
 #endif
+#include "columns.inc"
+#include "forward.inc"
 
 namespace {
 using Word = uint64_t;
 using Fn = void (SSimTop::*)();
 struct Span { unsigned bank, begin, end; };
 struct Bank { unsigned src, dst, bytes; };
-struct Wait { unsigned short lane, ticket; };
+using Wait = unsigned short;
 struct Task {
   Fn call;
-  unsigned short offset, count;
+  unsigned short id;
   bool future;
 };
 struct Op {
@@ -27,7 +29,7 @@ struct Op {
   unsigned short count;
   bool publish;
   Task first;
-  void (*pair)(SSimTop *);
+  void (*forward)(SSimTop *);
 };
 struct Plan {
   const Op *ops;
@@ -36,14 +38,21 @@ struct Plan {
   unsigned tail[SSimTop::kMtWorkerCount];
 };
 #include "schedule.inc"
+#include "state_deps.inc"
 static_assert(width == SSimTop::kMtWorkerCount);
 struct alignas(64) Counter { std::atomic<Word> value{0}; };
 struct Team {
   SSimTop *model = nullptr;
   const Plan *plan = nullptr;
-  Counter state[width], progress[width], done[width], run;
+  Counter state[width], done[width], run;
+  // Each publisher owns a line for one generation. Advancing past a
+  // consumer must not keep invalidating that consumer's cache line.
+  Counter ready[sizeof(cold_ops)/sizeof(Op)];
   bool transferMoved = false, sawReset = false, skipUpdate = false, split = false;
-  unsigned window = 0;
+  bool lookahead = false, distribute = false, live = false;
+  unsigned window = 0, search = 12;
+  bool partial = false, rolling = false, closed = false;
+  Word launched = 0;
   Word inflight = 0, steps = 0, ahead = 0, overlapped = 0;
 #ifdef WAVE_TRACE
   struct alignas(64) Range { Word first, last; } times[width];
@@ -58,47 +67,29 @@ inline void wait(const Counter &flag, Word goal) {
   while (flag.value.load(std::memory_order_acquire) < goal) __builtin_ia32_pause();
 }
 
-inline void transfer(void *src, const void *dst, unsigned bytes, const Span &span) {
-  unsigned end = std::min(bytes, span.end);
-  if (span.begin < end)
-    SSimTop::mtConeCommitBlock(static_cast<unsigned char *>(src) + span.begin,
-        static_cast<const unsigned char *>(dst) + span.begin, end - span.begin, nullptr, 0, 0);
-}
-
-inline void handoff(SSimTop &d, const Task &task) {
-  auto *base = reinterpret_cast<unsigned char *>(&d);
-  for (unsigned j = 0; j < task.count; ++j) {
-    const auto &s = shifted[task.offset + j];
-    const auto &b = banks[s.bank];
-    transfer(base + b.src, base + b.dst, b.bytes, s);
-  }
-}
-
-inline void invoke(SSimTop &d, const Task &task) {
-  if (task.future && task.count) handoff(d, task);
-#ifdef WAVE_TRACE
-  if (!task.future) measured.last = __builtin_ia32_rdtsc();
-#endif
-  (d.*task.call)();
-#ifdef WAVE_TRACE
-  if (task.future && !measured.first) measured.first = __builtin_ia32_rdtsc();
-#endif
-  if (!task.future && task.count) handoff(d, task);
-}
+#include "issue.inc"
 
 void worker(SSimTop &d, unsigned id, Word gen) {
   const Plan &plan = *team.plan;
   // Prime evaluates only the pure T prefix, after the full T update. Its
   // matching steady wave must not apply memory or register updates twice.
   if (!team.skipUpdate) {
+    if (!id && team.partial) {
+      // Workers waiting only on remote banks need not pay the host lane's
+      // state latency. All readers of its state acquire state[0] separately.
+      team.run.value.store(gen, std::memory_order_release);
+    }
     (d.*updates[id])();
+    // Src(T) consumed Dst(T-1). Install this bank's saved T writes only
+    // now, before workers may read Dst(T) in a T+1 codelet.
+    if (team.transferMoved && apply[id]) apply[id](&d);
+    team.state[id].value.store(gen, std::memory_order_release);
     if (id) {
-      team.state[id].value.store(gen, std::memory_order_release);
       while (team.run.value.load(std::memory_order_acquire) < gen) {
         if (d.mtStop.load(std::memory_order_acquire)) return;
         __builtin_ia32_pause();
       }
-    } else {
+    } else if (!team.partial) {
       for (unsigned i = 1; i < width; ++i) wait(team.state[i], gen);
       team.run.value.store(gen, std::memory_order_release);
     }
@@ -106,42 +97,64 @@ void worker(SSimTop &d, unsigned id, Word gen) {
 #ifdef WAVE_TRACE
   measured = {};
 #endif
-  const Word epoch = gen << 16;
-  unsigned cursor = plan.begin[id];
-  auto execute = [&](unsigned end) {
-    for (; cursor < end; ++cursor) {
-      const auto &op = plan.ops[cursor];
-      for (unsigned j = 0; j < op.count; ++j) {
-        const auto &dep = plan.waits[op.offset + j];
-        wait(team.progress[dep.lane], epoch + dep.ticket);
-      }
-      if (op.pair) {
-#ifdef WAVE_TRACE
-        measured.last = __builtin_ia32_rdtsc();
-#endif
-        op.pair(&d);
-#ifdef WAVE_TRACE
-        if (!measured.first) measured.first = __builtin_ia32_rdtsc();
-#endif
-      } else {
-        invoke(d, op.first);
-      }
-      if (op.publish) team.progress[id].value.store(epoch + cursor - plan.begin[id] + 1, std::memory_order_release);
+  constexpr Word all = (Word(1)<<width)-1;
+  Word missing = team.partial && !team.skipUpdate ? all ^ (Word(1)<<id) : 0;
+  auto acquire = [&](Word mask) {
+    mask &= missing;
+    missing ^= mask;
+    while (mask) {
+      wait(team.state[__builtin_ctzll(mask)],gen);
+      mask &= mask-1;
     }
   };
-  const bool split = team.split && id && &plan == &steady;
-  execute(split ? plan.tail[id] : plan.begin[id+1]);
+  auto needs = &plan==&steady ? steady_state : &plan==&prime ? prime_state : cold_state;
+  bool pending = team.distribute && team.live && &plan != &prime;
+  auto slack = [&] {
+    if (!pending) return false;
+    pending = false;
+    acquire(all);
+    columns[id](&d);
+    return true;
+  };
+  auto run = [&](const Op &op) {
+    if (missing) acquire(needs[&op-plan.ops]);
 #ifdef WAVE_TRACE
-  team.times[id] = measured;
+    if (!op.first.future) measured.last = __builtin_ia32_rdtsc();
 #endif
-  if (!mtDeferredEvents.empty()) d.mtDeferredEventsByWorker[id] = mtTakeDeferredEvents();
-  if (id) team.done[id].value.store(gen, std::memory_order_release);
-  if (split) {
-    // The host may consume T now. Only private, terminal T+1 work remains.
-    // The next state's barrier also joins these tails before any consumer.
+    if (op.forward) op.forward(&d);
+    else if (team.distribute && team.live && shortRoot[op.first.id]) shortRoot[op.first.id](&d);
+    else (d.*op.first.call)();
+#ifdef WAVE_TRACE
+    if (op.forward && !measured.first) measured.first = __builtin_ia32_rdtsc();
+#endif
+  };
+  const bool split = team.split && id && &plan == &steady;
+  auto release = [&] {
+#ifdef WAVE_TRACE
+    team.times[id] = measured;
+#endif
+    if (!mtDeferredEvents.empty()) d.mtDeferredEventsByWorker[id] = mtTakeDeferredEvents();
+    if (id) team.done[id].value.store(gen, std::memory_order_release);
+  };
+  if (team.lookahead) {
+    issue(plan,id,gen,split,run,release,slack);
+  } else {
+    slack();
+    unsigned cursor = plan.begin[id];
+    auto execute = [&](unsigned end) {
+      for (; cursor < end; ++cursor) {
+        const auto &op = plan.ops[cursor];
+        for (unsigned j = 0; j < op.count; ++j)
+          wait(team.ready[plan.waits[op.offset+j]],gen);
+        run(op);
+        if (op.publish) team.ready[cursor].value.store(gen, std::memory_order_release);
+      }
+    };
+    execute(split ? plan.tail[id] : plan.begin[id+1]);
+    release();
     execute(plan.begin[id+1]);
-    if (!mtDeferredEvents.empty()) std::abort();
   }
+  if (split && !mtDeferredEvents.empty()) std::abort();
 }
 
 void launch(SSimTop &d, const Plan &plan, bool skipUpdate) {
@@ -157,11 +170,9 @@ void join(SSimTop &d) {
 }
 
 #ifdef WAVE_TRACE
-// At a mixed cut, advanced Src already contains the completed T destination.
-// Canonicalize in a scratch buffer only; never mutate live state for tracing.
+// T+1 writes are private, so Dst is the intact architectural T image.
 void trace(SSimTop &d) {
   auto *base = reinterpret_cast<unsigned char *>(&d);
-  static std::vector<unsigned char> scratch(sizeof(SSimTop::MtRegisterBlockW0));
   static FILE *records = std::fopen("trace.bin", "wbx");
   if (!records) std::abort();
   joined();
@@ -169,15 +180,6 @@ void trace(SSimTop &d) {
   for (unsigned i = 0; i < width; ++i) {
     auto &b = banks[i];
     auto *data = base + b.dst;
-    if (team.transferMoved) {
-      scratch.resize(b.bytes);
-      std::memcpy(scratch.data(), base + b.src, b.bytes);
-      for (unsigned j = bounds[i]; j < bounds[i+1]; ++j) {
-        auto &s = remaining[j];
-        if (s.begin < b.bytes) std::memcpy(scratch.data() + s.begin, data + s.begin, std::min(s.end, b.bytes) - s.begin);
-      }
-      data = scratch.data();
-    }
     stateHash[i] = XXH3_128bits(data, b.bytes);
   }
   Word staged = 0;
@@ -200,13 +202,6 @@ void trace(SSimTop &d) {
 #endif
 } // namespace
 
-// The four original translation units keep reset and all RAM stores. Only
-// register spans already handed off in the preceding wave are excluded.
-void wave_transfer(unsigned i, void *src, const void *dst, unsigned bytes) {
-  if (!team.transferMoved) return SSimTop::mtConeCommitBlock(src, dst, bytes, nullptr, 0, 0);
-  for (unsigned j = bounds[i]; j < bounds[i+1]; ++j) transfer(src, dst, bytes, remaining[j]);
-}
-
 extern "C" void __real__ZN7SSimTop7mtStartEv(SSimTop *);
 extern "C" void __real__ZN7SSimTop6stepMtEv(SSimTop *);
 extern "C" void __wrap__ZN7SSimTop7mtStartEv(SSimTop *d) {
@@ -215,6 +210,16 @@ extern "C" void __wrap__ZN7SSimTop7mtStartEv(SSimTop *d) {
   team.model = d;
   team.window = w[0] - '0';
   if (!team.window) return __real__ZN7SSimTop7mtStartEv(d);
+  const char *state = std::getenv("GSIM_STATE");
+  team.partial = state && !std::strcmp(state,"1");
+  const char *rolling = std::getenv("GSIM_ROLL");
+  team.rolling = rolling && !std::strcmp(rolling,"1");
+  if (const char *n = std::getenv("GSIM_SEARCH"))
+    team.search = std::min<unsigned>(128,std::strtoul(n,nullptr,10));
+  const char *issue = std::getenv("GSIM_ISSUE");
+  team.lookahead = issue && !std::strcmp(issue, "1");
+  const char *stripes = std::getenv("GSIM_COLUMNS");
+  team.distribute = stripes && !std::strcmp(stripes, "1");
   const char *batch = std::getenv("GSIM_DIFF_BATCH");
   const char *n = std::getenv("DIFFTEST_N");
   team.split = batch && !std::strcmp(batch, "1") && n && std::strtoull(n, nullptr, 10) > 1;
@@ -246,16 +251,21 @@ extern "C" void __wrap__ZN7SSimTop6stepMtEv(SSimTop *d) {
     __real__ZN7SSimTop6stepMtEv(d);
   } else {
     const bool reset = resetting(*d);
-    if (reset && team.transferMoved) {
+    if (reset && team.live) {
       std::fprintf(stderr, "reset re-entry after retiming is not supported\n");
       std::abort();
     }
     team.sawReset |= reset;
-    const bool open = team.window == 2 && team.sawReset && !reset;
+    if (team.sawReset && !reset && !team.live) {
+      if (team.inflight) std::abort();
+      team.live = true;
+    }
+    const bool open = team.window == 2 && team.live;
     if (open && !team.transferMoved) {
       if (team.inflight) std::abort();
       launch(*d, prime, false);
       join(*d);
+      seedCarry(d);
       launch(*d, steady, true);
     } else if (!team.inflight) {
       launch(*d, open ? steady : cold, false);
@@ -271,15 +281,21 @@ extern "C" void __wrap__ZN7SSimTop6stepMtEv(SSimTop *d) {
 #ifdef WAVE_TRACE
   trace(*d);
 #endif
+  // Only private next-state updates run during the host's reference work.
+  // The host reopens device/DPI issue on entry to the next step. Do not
+  // start a new update after the final display-dump frame.
+  if (team.rolling && team.transferMoved && team.split && !team.closed) {
+    launch(*d,steady,false);
+    ++team.launched;
+  }
 }
 
-// This hook is reached only at a queue drain. Workers can start the next
-// state update while NEMU consumes immutable packets. No host call or DPI
-// producer can execute until the next step releases the state barrier.
+// Drain overlap is idempotent when the rolling cut already launched the
+// workers. No DPI producer can run before the next host release.
 extern "C" void km_advance_state() {
-  if (!team.window || team.inflight) std::abort();
-  if (team.window == 2 && !team.transferMoved) return;
-  launch(*team.model, team.transferMoved ? steady : cold, false);
+  if (!team.window) std::abort();
+  if (!team.live || (team.window == 2 && !team.transferMoved)) return;
+  if (!team.inflight) launch(*team.model, team.transferMoved ? steady : cold, false);
   ++team.ahead;
 }
 extern "C" void km_reference_complete() {
@@ -292,6 +308,9 @@ extern "C" void km_reference_complete() {
   }
 }
 extern "C" void km_activity() {
+  team.closed = true;
+  std::fprintf(stderr, "[schedule] issue=%u columns=%u partial=%u launched=%lu\n",
+               unsigned(team.lookahead),unsigned(team.distribute),unsigned(team.partial),team.launched);
   unsigned outside = 0;
   if (team.split) for (unsigned i = 1; i < width; ++i) outside += steady.begin[i+1] - steady.tail[i];
   std::fprintf(stderr, "[wave] width=%u window=%u steps=%lu advanced=%lu fused_pairs=%lu drains_started=%lu overlapped=%lu outside_join=%lu\n",

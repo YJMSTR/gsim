@@ -28,13 +28,15 @@ memory = group/'memory.current'
 sampled_peak = int(memory.read_text())
 
 
-def execute(tag, kind, w, n, batch=False, overlap=False):
+def execute(tag, kind, w, n, batch=False, overlap=False, issue=True, columns=True, partial=True, roll=True, search=12):
     global sampled_peak
     wd = out / tag
     wd.mkdir()
     args = [str(exes[kind]),'-i',str(image),'--diff',str(nemu),'-b','0','-e','0','-C',str(cycles)]
     env = dict(GSIM_THREADS=str(len(cpus)),GSIM_MT_EXECUTOR='dense',GSIM_MT_CPU_AFFINITY='auto',
                GSIM_WAVE=str(w),GSIM_OVERLAP=str(int(overlap)),GSIM_DIFF_BATCH=str(int(batch)),
+               GSIM_ISSUE=str(int(issue)), GSIM_COLUMNS=str(int(columns)),
+               GSIM_STATE=str(int(partial)), GSIM_ROLL=str(int(roll)), GSIM_SEARCH=str(search),
                TMPDIR=str(wd),HOME=str(wd),PWD=str(wd))
     if n is not None:
         env['DIFFTEST_N'] = str(n)
@@ -72,6 +74,11 @@ def execute(tag, kind, w, n, batch=False, overlap=False):
         for k in ('n','instructions','packets','checks','fused','tail','queued_frames','queued_instructions','dispatches',
                   'max_frames','window','steps','advanced','fused_pairs','drains_started','overlapped','outside_join'):
             row[k] = number(r' '+k+r'=(\d+)')
+        row['launched'] = number(r' launched=(\d+)')
+        assert bool(row['launched']) == (w == 2 and batch and roll)
+        for key,value in [('issue',issue),('columns',columns),('partial',partial)]:
+            row[key] = number(' '+key+r'=(\d+)')
+            assert row[key] == int(value and w > 0)
         assert row['window'] == w and row['n'] == (n or 1) and row['checks'] > 0
         if row['n'] == 1:
             assert row['checks'] == row['packets'] and not row['tail']
@@ -129,9 +136,24 @@ elif mode == 'edge':
     assert rows[-2]['checks'] == 1 and rows[-2]['tail'] == 0
     assert rows[-1]['checks'] == rows[-1]['tail'] == 1
 elif mode == 'sample':
-    execute('native','wave',0,1)
+    execute('original','origin',0,None)
     execute('static','wave',1,1)
+    execute('batch','wave',1,64,True,True)
     execute('fused','wave',2,64,True,True)
+elif mode == 'search':
+    execute('original','origin',0,None)
+    for n in (4,12,24,48,64,0):
+        execute('k'+str(n),'wave',2,64,True,True,search=n)
+elif mode == 'paired':
+    arms = {'A':('origin',0,None), 'B':('wave',2,64,True,True),
+            'C':('wave',1,64,True,True), 'D':('wave',2,1,False,False),
+            'U':('wave',2,64,True,True,False), 'V':('wave',1,64,True,True,False),
+            'E':('wave',2,64,True,True,True,False), 'F':('wave',1,64,True,True,True,False),
+            'G':('wave',2,64,True,True,True,True,False,True),
+            'H':('wave',2,64,True,True,True,True,True,False),
+            'I':('wave',2,64,True,True,True,True,False,False)}
+    for i, label in enumerate(sys.argv[6]):
+        execute(f'{i:02d}-{label}',*arms[label])
 elif mode == 'time':
     cases = [('original','origin',0,None,False,False), ('native','wave',0,1,False,False),
              ('compare-only','wave',0,64,False,False),

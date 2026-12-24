@@ -1,4 +1,4 @@
-"""Rebuild the four update TUs, scheduler and instruction window only."""
+"""Relink the frozen model with cross-cycle codelets and a retimed schedule."""
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import hashlib
@@ -18,8 +18,8 @@ out.mkdir(parents=True, exist_ok=False)
 t0 = time.monotonic()
 a = json.loads((root/'evidence/frozen.json').read_text())
 checked(a['header'])
-sources = build(a, out, int(sys.argv[2]) if len(sys.argv) > 2 else 64,
-                float(sys.argv[4]) if len(sys.argv) > 4 else 0.97)
+sources = build(a, out, float(sys.argv[2]) if len(sys.argv) > 2 else 0.85,
+                int(sys.argv[3]) if len(sys.argv) > 3 else 1700)
 cs = dt / 'src/test/csrc'
 sources.update(wave=src/'wave.cpp', check=src/'wave.cpp', emu=cs/'emu/emu.cpp', difftest=cs/'difftest/difftest.cpp')
 api = a['helpers']
@@ -47,14 +47,11 @@ def compile_unit(item):
     name, file = item
     extra = ['-DWAVE_TRACE'] if name == 'check' else []
     obj = out/(name+'.o')
-    if len(sys.argv) > 3 and name.startswith('SimTop'):
-        prev = Path(sys.argv[3]).resolve()
-        if (prev/obj.name).is_file() and (prev/file.name).read_bytes() == file.read_bytes():
-            shutil.copyfile(prev/obj.name, obj)
-            return
-    if name == 'pairs':
+    if name in ('pairs','columns'):
         extra += ['-ffunction-sections']
     run(name, [*flags, *extra, '-c', file, '-o', obj])
+    if name == 'columns':
+        run('isolate-columns', ['llvm-objcopy-23','--localize-symbols='+str(out/'local-columns'),obj])
     if name == 'pairs':
         run('isolate', ['llvm-objcopy-23','--localize-symbols='+str(out/'localize'),obj])
         # Check that both task calls disappeared from each emitted pair.
@@ -78,7 +75,7 @@ assert len(objects) == len(set(objects))
 ld = ['clang++-23','-pthread','-Wl,--wrap=_ZN7SSimTop7mtStartEv','-Wl,--wrap=_ZN7SSimTop6stepMtEv',out/'pairs.o']
 for kind in ('check','wave'):
     wraps = ['-Wl,--wrap='+c for c in calls] if kind == 'check' else []
-    run('link-'+kind, [*ld, *wraps, out/(kind+'.o'), *objects, *a['link'], out/kind])
+    run('link-'+kind, [*ld, *wraps, out/(kind+'.o'), out/'columns.o', *objects, *a['link'], out/kind])
 result = dict(seconds=time.monotonic()-t0, changed=list(sources), events=calls,
               sha={k:hashlib.sha256((out/k).read_bytes()).hexdigest() for k in ['check','wave','schedule.inc']})
 (out/'build.json').write_text(json.dumps(result,indent=2))
