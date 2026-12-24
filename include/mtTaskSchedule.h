@@ -50,9 +50,9 @@ struct MtWorkerPlan {
   std::vector<int> waitSlots_;
   std::vector<int> storeSlots_;
   std::vector<int> localWaitSlots_;
-  // stateTasks_[w] -> all-worker state barrier -> workerTasks_[w].
-  // State and compute task IDs have separate namespaces; no state task is
-  // included in the token DAG, lookahead, or asynchronous-reset replay.
+  // With state credits the first workerCount token slots publish the pinned
+  // state tasks. Otherwise compute starts behind the all-worker barrier.
+  bool stateCredits_ = false;
   std::vector<MtStateTask> stateTasks_;
   std::unordered_map<Node*, int> stateTaskByNode_;
   std::vector<MtReset> resets_;

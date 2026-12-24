@@ -84,6 +84,31 @@ int groupCost(const std::vector<Node*>& members) {
   return mtcost::bounded(work);
 }
 
+bool provablyReadOnlyTopInput(const Node* node) {
+  // Top-level inputs are published by the interface before compute dispatch.
+  // Any incoming data or ordering edge makes this an ordering participant,
+  // rather than a stable source whose producer token can be elided.
+  return node->status == VALID_NODE && node->type == NODE_INP &&
+         node->assignTree.empty() && node->prev.empty() && node->depPrev.empty();
+}
+
+bool independentWholeRegisterCopy(const Node* node) {
+  if (node->status != VALID_NODE || node->type != NODE_REG_DST ||
+      !node->regSplit || node->regNext == nullptr ||
+      !mtIsCycleStartRegisterUpdate(node->regNext) || node->assignTree.size() != 1) {
+    return false;
+  }
+  const ExpTree* assignment = node->assignTree.front();
+  const ENode* lvalue = assignment->getlval();
+  const ENode* root = assignment->getRoot();
+  if (lvalue == nullptr || root == nullptr || lvalue->nodePtr != node ||
+      !lvalue->child.empty() || root->opType != OP_EMPTY || !root->child.empty()) {
+    return false;
+  }
+  const Node* source = root->nodePtr;
+  return source != nullptr && mtIsCycleStartRegisterUpdate(source);
+}
+
 MtTaskKind taskKind(const SuperNode* super) {
   if (super->superType == SUPER_EXTMOD) return MtTaskKind::ExtModule;
   return MtTaskKind::Normal;
@@ -113,6 +138,7 @@ class DirectMTaskCoarsener {
     mergeOut1Groups();
     mergeIn1Groups();
     mergeSiblingGroups();
+    if (globalConfig.MtScheduler == "ready") splitIndependentRegisterCopies(targetTasks);
     topologicalOrder();
     formFinalTasks(plan, targetTasks);
   }
@@ -138,9 +164,21 @@ class DirectMTaskCoarsener {
     for (Node* reg : graph_.regsrc) {
       if (mtIsCycleStartRegisterUpdate(reg)) plan.stateRegisters_.push_back(reg);
     }
+    // State and host inputs need storage even when they have no compute task.
+    plan.emissionNodes_ = plan.stateRegisters_;
+    std::set<Node*> topInputs;
+    if (globalConfig.MtScheduler == "ready") {
+      topInputs.insert(graph_.input.begin(), graph_.input.end());
+    }
     groups_.reserve(graph_.sortedSuper.size());
     for (SuperNode* super : graph_.sortedSuper) {
       if (super->member.empty() && super->superType != SUPER_EXTMOD) {
+        continue;
+      }
+      if (super->superType == SUPER_VALID && super->member.size() == 1 &&
+          topInputs.count(super->member.front()) != 0 &&
+          provablyReadOnlyTopInput(super->member.front())) {
+        plan.emissionNodes_.push_back(super->member.front());
         continue;
       }
       Group group;
@@ -581,6 +619,60 @@ class DirectMTaskCoarsener {
     rebuildEdges();
   }
 
+  bool hasInternalDependency(const Node* node, int groupId) const {
+    auto internal = [&](Node* adjacent) { return groupFor(adjacent) == groupId; };
+    return std::any_of(node->prev.begin(), node->prev.end(), internal) ||
+           std::any_of(node->depPrev.begin(), node->depPrev.end(), internal) ||
+           std::any_of(node->next.begin(), node->next.end(), internal) ||
+           std::any_of(node->depNext.begin(), node->depNext.end(), internal);
+  }
+
+  void splitIndependentRegisterCopies(int targetTasks) {
+    long long total = 0;
+    for (int id : order_) total += groupCost(groups_[id].members);
+    const long long target = std::max(1LL, (total + targetTasks - 1) / targetTasks);
+
+    // Only peel independent whole copies. Leave all other members together:
+    // partitioning an arbitrary residual group can introduce a cycle.
+    const size_t originalCount = order_.size();
+    for (size_t index = 0; index < originalCount; ++index) {
+      const int id = order_[index];
+      Group& group = groups_[id];
+      if (group.kind != MtTaskKind::Normal || group.members.size() < 2) continue;
+      std::vector<Node*> copies;
+      long long cost = 0;
+      for (Node* node : group.members) {
+        if (!independentWholeRegisterCopy(node) || hasInternalDependency(node, id)) continue;
+        copies.push_back(node);
+        cost += mtStructuralNodeCost(node);
+      }
+      if (copies.size() < 2 || cost <= target) continue;
+      const int topologyKey = group.topologyKey;
+      const uintptr_t orderKey = group.orderKey;
+      for (Node* copy : copies) groupByNode_.at(copy) = -1;
+      auto& members = group.members;
+      members.erase(std::remove_if(members.begin(), members.end(),
+                                   [&](Node* n) { return groupFor(n) < 0; }), members.end());
+      int chunk = members.empty() ? id : -1;
+      long long load = 0;
+      for (Node* copy : copies) {
+        const int work = mtStructuralNodeCost(copy);
+        if (chunk < 0 || (load && load + work > target)) {
+          chunk = static_cast<int>(groups_.size());
+          groups_.emplace_back();
+          groups_.back().topologyKey = topologyKey;
+          groups_.back().orderKey = orderKey;
+          order_.push_back(chunk);
+          load = 0;
+        }
+        groups_[chunk].members.push_back(copy);
+        groupByNode_.at(copy) = chunk;
+        load += work;
+      }
+    }
+    if (order_.size() != originalCount) rebuildEdges();
+  }
+
   std::vector<int> dependencyOrder() const {
     std::vector<int> cppId(groups_.size(), -1);
     for (size_t i = 0; i < order_.size(); ++i) cppId[static_cast<size_t>(order_[i])] = i;
@@ -652,9 +744,6 @@ class DirectMTaskCoarsener {
   void formFinalTasks(MtTaskPlan& plan, int targetTasks) {
     plan.partitionGroupCount_ = static_cast<int>(order_.size());
     plan.partitionGroupByNode_.clear();
-    // Storage / initialization / reset snapshots still need these nodes even
-    // though they no longer belong to any compute task or partition group.
-    plan.emissionNodes_ = plan.stateRegisters_;
     for (int groupId : order_) {
       for (Node* node : groups_[static_cast<size_t>(groupId)].members) {
         plan.partitionGroupByNode_[node] = groupId;

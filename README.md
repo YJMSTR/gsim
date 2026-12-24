@@ -1,6 +1,75 @@
-# gsim-mt Champion Delivery: cptopdown + dirty-chunk
+# GSIM-MT: single-cycle ready scheduling
 
-This branch contains the currently verified champion implementation: **cptopdown + dirty-chunk**.
+`--mt-scheduler=ready` builds a schedule from the FIRRTL being compiled. It works
+in the dense multithreaded backend; `heft` remains the default. Neither a previous
+simulator nor a workload, profiling run, training window or per-design schedule
+is an input to `ready`. The generated model still finishes one complete step
+before returning to its caller. This option does **not** fuse cycles, batch
+DiffTest, change the number of NEMU comparisons or replace the harness.
+
+## Try it on the included memory design
+
+Run at the repository root on Linux x86-64 with GNU make, Flex, Bison, GMP
+development headers and Clang 19+ with C++17 and `_BitInt` support. This example
+uses four available cores and needs neither a submodule nor a RISC-V toolchain.
+
+```bash
+make build-gsim CXX=clang++ -j4
+export GSIM_THREADS=4 GSIM_MT_EXECUTOR=dense GSIM_MT_CPU_AFFINITY=auto
+OUT=$(mktemp -d)
+build/gsim/gsim --mt-mode=on --mt-scheduler=ready \
+  --mt-target-tasks=64 --mt-lookahead-window=12 \
+  --dir "$OUT" test/mt-memory-commit.fir
+clang++ -std=c++17 -O1 -Wno-parentheses-equality -pthread -I"$OUT" \
+  "$OUT"/*.cpp test/mt-memory-commit.cpp -o "$OUT/emu"
+"$OUT/emu"
+```
+
+Check the generator's **`scheduler=ready`** line, worker count, state barrier,
+publisher and remote-wait counts. The example prints a checksum over 10,000
+steps. For the differential tests (Python 3 and `clang++`):
+
+```bash
+python3 test/test_mt_state_tasks.py
+```
+
+## Use it on another design
+
+- Replace the input with a FIRRTL design supported by GSIM-MT. Build its
+  generated `.cpp` files with **its own** driver and external module definitions.
+  Keep the same input, compiler flags, driver, thread affinity and workload
+  when comparing `--mt-scheduler=heft` and `--mt-scheduler=ready`. Generate each
+  in a fresh directory. Compare the outputs before comparing elapsed time.
+- `GSIM_THREADS` includes the calling worker. Set it **before generation**
+  and to the same value at runtime. Regenerate and recompile when changing
+  worker count, scheduler, partitioning or window. Changing only the workload
+  needs no regeneration. `--threads` controls the parser, not the simulator.
+- Select `GSIM_MT_EXECUTOR=dense` at runtime. Optional `GSIM_MT_CPU_AFFINITY=auto`
+  pins workers within the process's allowed CPU set. Allow at least one
+  physical core per worker. Use `--mt-lookahead-stats=on` at generation to
+  diagnose stalls; leave it off for timings.
+- `--mt-target-tasks` is a partitioning target, not a required count.
+  `--mt-lookahead-window=0` keeps fixed worker order (default). A positive
+  window permits independent tasks to pass a blocked task. Windows 1–64 use
+  a moving completion mask; larger windows use explicit predecessor lists.
+  Chains can exceed 64 tasks in either case.
+- Each remote producer publishes once to all consumers. Up to 64 workers,
+  compute tasks wait on relevant state updates, including reads **and** writes
+  of prior-cycle storage. Opaque effects wait conservatively. Above 64 workers
+  the state phase retains its all-worker barrier. Both paths retain the final
+  join, reset handling and pending memory commits.
+
+This is a scheduling choice, not a guarantee of speedup. Dependency depth,
+task size and synchronization costs vary with the circuit and input activity.
+The post-link experiment at `68d36ccd48` required a frozen model. Its results
+are **not** measurements of this native generator.
+
+<details>
+<summary>Historical XiangShan HEFT reference (not the ready scheduler)</summary>
+
+The following recipe and measurements describe the earlier **cptopdown +
+dirty-chunk** configuration. Its specific RTL, DiffTest branch, workloads and
+paths are not dependencies of the native `ready` option.
 
 Measured results (independent rebuild, 45/45 rc=0):
 
@@ -60,7 +129,7 @@ GSIM_THREADS=32 GSIM_MT_CONE_ACTIVITY=1 \
   /home/zhangyangjie/test/rtl-kunminghu-v3-frozen/SimTop.fir
 ```
 
-For a dirty-chunk-off control, omit `GSIM_MT_CONE_ACTIVITY=1` and keep all other arguments unchanged. The knob-off output must remain byte-identical to the baseline.
+For a dirty-chunk-off control, set `GSIM_MT_CONE_ACTIVITY=0` during generation and keep all other arguments unchanged.
 
 ### 3. Build the emulator
 
@@ -126,14 +195,12 @@ Correctness gates:
 - linux: `86469/30000`; long-window endpoints `1,687,494/300,000` and `5,552,703/1,000,000`
 - fulltrap: `GOOD TRAP pc=0x80001ca0`, `663758/304246`
 
-## Evidence and materials
-
-All build, generation, run, and validation instructions are contained in this README. No external design documents are required to reproduce the champion. The validation table above is the authoritative result for this branch.
-
 ## Notes
 
-- `GSIM_MT_CONE_ACTIVITY` is off by default; **enable it explicitly for the champion configuration**. Leave it off only for control runs.
+- Dirty-chunk commit is enabled by default. The historical recipe enables it explicitly.
 - Use the generator built from this branch. Do not mix models generated by other branches or generators.
 - Keep `--supernode-max-size` at its default (35) and `--cpp-max-size-KB` at 4096.
 - Topdown computation is part of the simulated design, not optional debug-only code. Do not remove it merely to speed up the simulator; it still affects simulation behavior.
-- The pre-fix t48/t64 scaling results are not the champion reference. This branch is the authoritative champion configuration.
+- The pre-fix t48/t64 scaling results are not the champion reference.
+
+</details>

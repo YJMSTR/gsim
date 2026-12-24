@@ -19,8 +19,7 @@ enum class MtTaskKind : uint8_t {
   StateUpdate,
 };
 
-// The value is published by the cycle-start state barrier, not by an MTask
-// token. Keep this predicate shared by partitioning, lowering and scheduling.
+// The value is published by a cycle-start update, not by a compute task.
 bool mtIsCycleStartRegisterUpdate(const Node* node);
 // Structural work units for partitioning; worker scheduling uses lowered code.
 int mtStructuralNodeCost(const Node* node);
