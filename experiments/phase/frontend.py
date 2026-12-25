@@ -5,8 +5,8 @@ from pathlib import Path
 
 P, X, E, OUT = (Path(os.environ[k]) for k in ('P','X','EVID','OUT'))
 width = int(os.environ['WIDTH'])
-origin = (P/'evidence/roots').read_text().splitlines()[1] if width == 8 else (P/'evidence/wide-roots').read_text().splitlines()[0]
-base = Path(origin)/'gsim-compile'
+base = Path(os.environ['BASE'])/'gsim-compile'
+original,common,binary={32:('scSource32','scCommon32','flow32'),48:('wideSource/48','commonW1/48','sched48')}[width]
 model = base/'model'
 commands = base/'wide-link-commands'
 
@@ -29,11 +29,12 @@ def run(tag, argv):
 def compile_ir():
     meta = read(model/'flow.json')
     assert meta['stats']['width']==width
-    expected = read(P/'evidence'/('source01' if width==8 else 'wideSource/16')/'extraction.json')
+    expected = read(P/'evidence'/original/'extraction.json')
+    assert expected['width']==width
     source = sorted(Path(o) for o in read(commands/'emu.json') if o.endswith('.o') and Path(o).parent==model)
     header, = model.glob('*.h')
     assert sha(header)==expected['dense_header'] and sha(model/'flow.json')==expected['profile']
-    assert sha(base/'emu')==sha(P.parent/'kmh-flow/repro/bin'/('flow'+str(width)))
+    assert sha(base/'emu')==sha(P.parent/'kmh-flow/repro/bin'/binary)
     def args(obj):
         cmd = read(commands/(obj.name+'.json'))
         assert cmd[-3:]==['-c','-o',str(obj)] and cmd[1]==str(obj.with_suffix('.cpp'))

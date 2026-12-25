@@ -31,7 +31,7 @@ def fields(g,info):
     return found
 
 def graph_data():
-    label='source01' if width==8 else 'wideSource/16'
+    from frontend import original as label
     source=X/label/'graph.pkl';identity=read(P/'evidence'/label/'extraction.json')
     assert sha(source)==identity['inputs'] and sha(model/'flow.json')==identity['profile']
     with source.open('rb')as f:g,info,cost=pickle.load(f)
@@ -130,7 +130,7 @@ def lower(reduction):
                 if tag=='R':reads[t].append((a,b))
                 elif tag=='W':stores.update(range(a,b))
                 elif tag=='K':cert[a,b]=t
-    assert len(fast)==doc['counts']['ok'] and set(reads)==fast and len(before)==n
+    assert len(fast)==doc['counts']['ok'] and set(reads)<=fast and len(before)==n
     count=Counter(); spill=defaultdict(list); tiles=defaultdict(set); direct=set()
     # Checks at the state producer precede release. A propagated certificate
     # requires the exact scalar, a single write and a proved same-tick path.

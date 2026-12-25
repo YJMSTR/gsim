@@ -7,6 +7,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IR/Verifier.h>
 #include <llvm/Passes/PassBuilder.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -58,6 +59,45 @@ struct Task {
         if (!n || GetPointerBaseWithConstantOffset(ptr,off,dl)!=f.getArg(0) || off<0 || uint64_t(off)+n>limit) return {};
         return {unsigned(off),unsigned(off+n)};
     }
+    // A compiler-merged store may select a constant offset from different
+    // predecessors. For indexed stores include the full range, including
+    // holes, never only the addresses seen in a training run.
+    bool boundedWrite(Value *ptr, uint64_t size) {
+        auto *gep=dyn_cast<GEPOperator>(ptr);
+        if (!gep || gep->getNumIndices()!=1 || !size || size>limit) return false;
+        int64_t base=0;
+        if(GetPointerBaseWithConstantOffset(gep->getPointerOperand(),base,dl)!=f.getArg(0)
+           || base<0 || uint64_t(base)>limit-size) return false;
+        auto step=dl.getTypeAllocSize(gep->getSourceElementType()).getFixedValue();
+        Value *x=gep->getOperand(1);
+        if (!step || !x->getType()->isIntegerTy(64) || dl.getIndexTypeSizeInBits(ptr->getType())!=64) return false;
+        uint64_t last=(limit-size-base)/step;
+        SmallVector<Range> ranges;
+        auto exact=[&](Value *item) {
+            auto *index=dyn_cast<ConstantInt>(item);
+            if (!index || index->getZExtValue()>last) return false;
+            uint64_t start=base+step*index->getZExtValue();
+            ranges.push_back({unsigned(start),unsigned(start+size)});
+            return true;
+        };
+        if(auto *phi=dyn_cast<PHINode>(x)) {
+            for(Value *v:phi->incoming_values())if(!exact(v))return false;
+        } else if(auto *sel=dyn_cast<SelectInst>(x)) {
+            if(!exact(sel->getTrueValue()) || !exact(sel->getFalseValue()))return false;
+        } else {
+            uint64_t bound;
+            if(auto *z=dyn_cast<ZExtInst>(x)) {
+                bound=(uint64_t(1)<<z->getSrcTy()->getIntegerBitWidth())-1;
+            } else if(auto *op=dyn_cast<BinaryOperator>(x);op&&op->getOpcode()==Instruction::And) {
+                auto *mask=dyn_cast<ConstantInt>(op->getOperand(1));if(!mask)return false;
+                bound=mask->getZExtValue();
+            } else return false;
+            if(bound>last || step*bound>65536)return false;
+            ranges.push_back({unsigned(base),unsigned(base+step*bound+size)});
+        }
+        for(auto r:ranges)outputs.emplace_back(r,nullptr);
+        return !ranges.empty();
+    }
     void inspect() {
         for (Instruction &i:instructions(f)) {
             ++before;
@@ -74,8 +114,10 @@ struct Task {
                 if (!st->isSimple()) {reason="volatile";continue;}
                 auto p=st->getPointerOperand();
                 if (isa<AllocaInst>(getUnderlyingObject(p))) continue;
-                auto r=address(p,dl.getTypeStoreSize(st->getValueOperand()->getType()));
-                if (!r.end) reason="indirect"; else outputs.emplace_back(r,st);
+                auto n=dl.getTypeStoreSize(st->getValueOperand()->getType()).getFixedValue();
+                auto r=address(p,n);
+                if (r.end) outputs.emplace_back(r,st);
+                else if (!boundedWrite(p,n)) reason="indirect";
             } else if (auto *intr=dyn_cast<MemIntrinsic>(&i)) {
                 auto p=intr->getDest(); if(isa<AllocaInst>(getUnderlyingObject(p))) continue;
                 auto *len=dyn_cast<ConstantInt>(intr->getLength());
@@ -112,7 +154,8 @@ struct Task {
             load->eraseFromParent();
             need.insert(r);++replaced;
         }
-        if(need.empty()) reason="live";
+        // A large live kernel still benefits from downstream pure-SSA cuts.
+        if(need.empty() && before<768) reason="live";
     }
 };
 

@@ -1,13 +1,13 @@
 """Only the driver varies. All builds contain the original ready model and host objects."""
 import re, sys
-from frontend import P, X, E, OUT, width, commands, model, read, sha
+from frontend import P, X, E, OUT, width, commands, model, read, sha, common, original
 from pathlib import Path
 src = Path(__file__).resolve().parent
 sys.path.insert(0,str(P/'trees/engine/experiments/ind'))
 import build
 
 def sources():
-    common,original,manifest = ('common01','source01',P/'inputs/manifest.json') if width==8 else ('commonW1/16','wideSource/16',P/'evidence/commonW1/16/manifest.json')
+    manifest=P/'evidence'/common/'manifest.json'
     observer = read(manifest)
     assert Path(observer['model_dir'])==model and observer['worker_count']==width
     host=X/common
