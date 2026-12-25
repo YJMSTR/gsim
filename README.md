@@ -7,6 +7,32 @@ uses observations to choose optimizations, **not** to decide whether a result
 is correct. The original task remains available when an assumption fails.
 Neither path batches `step()` calls or changes reference-check frequency.
 
+## Representative performance
+
+On the included FIR filter, **ready scheduling alone was fastest at four
+workers**. At 16 workers, the fitted build delivered **1.535x and 1.498x**
+the throughput of the original HEFT build at the same width. Four workers
+still gave higher absolute throughput on this small model. These are
+simulator steps per second for the included examples, not processor scores.
+
+Each cell shows **first run / repeat** on the same binaries. `heft` uses the
+parent generator (`378c66e0`, dirty-chunk commit). `native` uses the ready
+scheduler from `744442e1`; `optimized` adds specialization and placement.
+
+| Example | Workers | HEFT (kHz) | Native (kHz) | Optimized (kHz) | Native vs HEFT | Optimized vs HEFT |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| FIR filter | 4 | 574.2 / 568.5 | 772.7 / 777.1 | 756.8 / 753.2 | 1.347x / 1.377x | 1.317x / 1.298x |
+| FIR filter | 16 | 370.1 / 371.9 | 541.2 / 536.2 | 563.7 / 559.4 | 1.477x / 1.449x | 1.535x / 1.498x |
+| Memory commit | 4 | 591.9 / 583.6 | 812.3 / 833.6 | 723.0 / 738.5 | 1.376x / 1.428x | 1.204x / 1.252x |
+
+The largest A/A differences across the three builds were 2.0% / 1.4%,
+3.4% / 6.8% and 8.7% / 4.1%, respectively. The extra gain from fitting
+at 16 workers (7.0% / 5.6% over `native`) did not consistently exceed this
+noise. On memory commit, fitting **reduced** throughput by about 10% versus
+`native`. Measure both paths before choosing one.
+
+[Reproduce the table](#reproduce-the-table) or start with the small example below.
+
 ## Build and run a comparison
 
 On Linux x86-64, install GNU Make, GNU binutils, Flex, Bison, GMP development
@@ -52,21 +78,60 @@ python3 tools/mt/benchmark.py --filter "$work/filter" --workers 4
 python3 tools/mt/benchmark.py --pair "$work/filter/pair" --cycles 100000
 ```
 
-The examples use the current generator's `heft` path by default. For a
-separate comparison against the original `deliver/cptopdown-dirty-chunk`
-generator, build that revision in a second checkout of this repository:
+## Reproduce the table
+
+The quick examples above use the current generator for all three builds.
+The table instead uses `--baseline-gsim` to run the original generator from
+`deliver/cptopdown-dirty-chunk`. Use a checkout containing the parent commit.
+No other repository or workload files are needed.
+
+Measured on Linux x86-64, AMD EPYC 9654, with 16 physical cores in one NUMA
+node (two shared-L3 groups, no SMT siblings in the CPU set). Both worker
+counts used the same CPU set, local memory and no per-thread pinning.
+The generator used Clang 24; model compilation and the tools used Clang/LLVM
+23 with native CPU code generation. For equivalent placement, choose cores
+with `lscpu -e=CPU,CORE,NODE,CACHE` and start a shell with `numactl` before
+building. For example, `numactl --physcpubind=168-183 --membind=1 bash` on
+the measured host. Adjust the CPU and node IDs for your machine.
+
+Run this Bash block from the repository root. Each `--pair` run reuses the
+preceding binaries and reads the worker count from their plan.
 
 ```bash
+set -e
+unset GSIM_MT_CPU_AFFINITY GSIM_SAMPLE_START GSIM_SAMPLE_COUNT
+work=$(mktemp -d)
 git worktree add --detach "$work/base" 378c66e08a8d1ff910ee0cb48af4db4382bfe9af
-make -C "$work/base" -j4 build-gsim CXX=clang++
-python3 tools/mt/benchmark.py --filter "$work/comparison" --workers 4 \
-  --baseline-gsim "$work/base/build/gsim/gsim"
+make -C "$work/base" -j8 build-gsim CXX=clang++
+make -j8 build-gsim CXX=clang++
+make -j4 build-mt-tools CXX=clang++-23 LLVM_CONFIG=llvm-config-23
+
+compare() {
+  local dir="$work/$1" example=$2 workers=$3 steps=$4
+  python3 tools/mt/benchmark.py "$example" "$dir" --workers "$workers" \
+    --baseline-gsim "$work/base/build/gsim/gsim" --repeats 4 > "$dir.json"
+  python3 tools/mt/benchmark.py --pair "$dir/pair" --cycles "$steps" \
+    --repeats 4 > "$dir-repeat.json"
+}
+compare fir4 --filter 4 100000
+compare fir16 --filter 16 100000
+compare memory4 --example 4 10000
+printf 'Results: %s\n' "$work"/*.json
 ```
 
-This comparison uses the same FIRRTL, driver, width, task target, window and
-compiler flags. The generated graphs can differ. Use `optimized_over_native`
-to isolate the fitted pipeline from the scheduler change. The optional
-historical comparison requires a checkout containing the parent commit.
+Check `output` in both JSON reports: `750210ad0c5de45d` for the FIR filter
+and `65481b27f51b3e1a` for memory commit. Each report includes two back-to-back
+runs per build for `aa`, then four rounds alternating forward and reverse
+order. `khz` is steps divided by median whole-process seconds and 1,000.
+`paired_speedup` is the median of the within-round time ratios, **not** the
+ratio of the displayed rates. All builds use the same input, host, worker
+count, task target (64), window (16) and model compiler flags. The generated
+graphs can differ.
+
+Timing includes process startup and teardown, not compilation, calibration
+or the FIR trace comparison. `build_seconds` for the ready pair was 9.27 s
+(FIR, 4 workers), 9.32 s (FIR, 16) and 4.73 s (memory, 4). To remove just
+the baseline checkout after measurement, run `git worktree remove "$work/base"`.
 
 ## Use your own FIRRTL and host
 
