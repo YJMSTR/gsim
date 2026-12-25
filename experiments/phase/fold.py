@@ -18,14 +18,27 @@ def compiler(name):
 def profile(train):
     ev=prior(train)
     ones=zeros=0
-    apps=read(P/'protocol.json')['apps']
-    for name in apps:
-        desc=read(ev/(name+'.json')); assert desc['width']==width
-        assert int(desc['argv'][-1])+4==read(P/'protocol.json')['warm']
-        end=int(desc['stats'][1]);bits=X/train/name/'changes.bin'
-        assert sha(bits)==desc['changes'] and bits.stat().st_size==2*end
-        with bits.open('rb')as f:
-            ones |= int.from_bytes(f.read(end),'little'); zeros |= int.from_bytes(f.read(end),'little')
+    spec=read(P/'protocol.json')
+    first=read(ev/'calibration.json')['early']
+    layout=(ev/'layout.txt').read_bytes()
+    assert first!=train and layout==(prior(first)/'layout.txt').read_bytes()
+    end=int(layout.splitlines()[0].split()[2]); summary=[]
+    for factor,stage in enumerate((first,train),1):
+        for name in spec['apps']:
+            desc=read(prior(stage)/(name+'.json')); assert desc['width']==width
+            assert int(desc['argv'][-1])+spec['drain']==factor*spec['warm']
+            assert int(desc['stats'][1])==end and int(desc['stats'][2])==8192
+            expected_stop=spec['reset']+factor*spec['warm']
+            assert int(desc['env']['PH_STOP'])==expected_stop and int(desc['env']['PH_FIRST'])==expected_stop-8192
+            bits=X/stage/name/'changes.bin'
+            assert sha(bits)==desc['changes'] and bits.stat().st_size==2*end
+            with bits.open('rb')as f:
+                ones |= int.from_bytes(f.read(end),'little'); zeros |= int.from_bytes(f.read(end),'little')
+        summary.append(dict(stage=stage,stable_bits=(ones^zeros).bit_count(),observed=(ones|zeros).bit_count()))
+    assert summary[0]['observed']==summary[1]['observed']
+    assert summary[0]['stable_bits']>=summary[1]['stable_bits']
+    (E/'intersection.json').write_text(json.dumps(summary,indent=1))
+    print('assumptions',summary,flush=True)
     # Unobserved arrays have neither a zero nor a one; neither is a candidate.
     mask=ones^zeros
     with (OUT/'prediction').open('xb')as f:
