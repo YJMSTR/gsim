@@ -6,7 +6,7 @@ from pathlib import Path
 P, X, E, OUT = (Path(os.environ[k]) for k in ('P','X','EVID','OUT'))
 width = int(os.environ['WIDTH'])
 base = Path(os.environ['BASE'])/'gsim-compile'
-original,common,binary={32:('scSource32','scCommon32','flow32'),48:('wideSource/48','commonW1/48','sched48')}[width]
+original,common,binary={16:('wideSource/16','commonW1/16','flow16'),32:('scSource32','scCommon32','flow32'),48:('wideSource/48','commonW1/48','sched48')}[width]
 model = base/'model'
 commands = base/'wide-link-commands'
 
