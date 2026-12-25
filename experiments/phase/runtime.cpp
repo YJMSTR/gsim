@@ -23,6 +23,8 @@ struct Edge {unsigned off;uint16_t target;Byte expected,pad;};
 static_assert(sizeof(Edge)==8);
 #include "schedule.inc"
 #include "selected.inc"
+#include "spindle.h"
+#include "transfers.inc"
 static_assert(W==Model::kMtWorkerCount && N==Model::kMtBubbleTaskCount);
 extern "C" {
 extern const Byte ph_expected[];
@@ -45,6 +47,21 @@ unsigned cpu[W];
 bool probe;
 inline void require(bool ok){if(!ok) std::abort();}
 inline U now(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return U(t.tv_sec)*1000000000+t.tv_nsec;}
+Spindle team;
+#ifdef IND_AUDIT
+std::atomic<U> assisted{},transfers{};
+#endif
+extern "C" void spindle_group(void* model,unsigned site){
+#ifdef SPINDLE_PARALLEL
+    team.run(model,groups,site,parts[site]);
+#else
+    for(unsigned i=0;i<parts[site];++i)groups[site][i](model);
+#endif
+#ifdef IND_AUDIT
+    inspect_group(model,site);
+    transfers.fetch_add(1,std::memory_order_relaxed);
+#endif
+}
 struct alignas(64) Ticket {std::atomic<U> gen{0};};
 Ticket published[Slots],finished[W];
 // Any number of ordered predecessors may reject the same consumer. No clear
@@ -160,7 +177,21 @@ template<bool Profile>void execute(Model* d,unsigned w,U gen){
             }
             if(issued)continue;
             U wait=0;if constexpr(Profile)wait=now();
+#ifdef SPINDLE_PARALLEL
+            // Never claim from a busy lane or before the normal ready scan.
+            // Helpers only perform bounded, synchronous leaf operations.
+            while(!ready(op)){
+                if(team.assist(d,groups)){
+#ifdef IND_AUDIT
+                    assisted.fetch_add(1,std::memory_order_relaxed);
+#endif
+                }else{
+                    for(unsigned spin=0;spin<8;++spin){_mm_pause();if(ready(op))break;}
+                }
+            }
+#else
             do{_mm_pause();}while(!ready(op));
+#endif
             if constexpr(Profile)stats.spin+=now()-wait;
         }
         call(op);unsigned retired=1+__builtin_ctzll(~done);head+=retired;done>>=retired;
@@ -259,6 +290,7 @@ void stv_release(Model* d){
     d->mtStopWorkers();
 #ifdef IND_AUDIT
     trace_close();
+    if(mode==Phase)fprintf(stderr,"spindle groups %lu assisted %lu\n",transfers.load(),assisted.load());
 #endif
     FILE* f=fopen("stats.tsv","wx");require(f);
     fprintf(f,"time %lu %lu %lu %lu\n",beginStamp,endStamp,d->cycles,span);
