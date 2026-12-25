@@ -9,7 +9,9 @@ def summarize(tag,*overrides):
     source=read(prior(f'{tag}Cross{width}')/'cross.json')
     assert source['width']==width and (source['shard'],source['echo'])==(shard,echo)
     cores=source['worker'][echo];assert len(set(cores))==width
-    assert len(overrides) in (0,3)
+    assert len(overrides) in (0,3,4)
+    probe_name=overrides[3] if len(overrides)==4 else echo+'Probe'
+    overrides=overrides[:3]
     cells=list(zip(overrides or (shard,echo,base),[(None,shard),(None,echo),(shard,echo)],strict=True))
     rows=[];proof={};resources={};cost={}
     def stage(name,pinned=False):
@@ -47,7 +49,7 @@ def summarize(tag,*overrides):
         name=f'{tag}{k}{width}';stage(name,k in ('Train','Activity'));cost[k]=resources[name]['seconds']
     for name in (shard,echo):
         stage(name+'Gate',True);stage(name+'Audit');stage(name+'Build');cost[name+'Build']=resources[name+'Build']['seconds']
-    shadow=read(stage(echo+'Shadow')/'echo.json');probe=stage(echo+'Probe',True)
+    shadow=read(stage(echo+'Shadow')/'echo.json');probe=stage(probe_name,True)
     assert read(probe/'pre.json')['args'][-3:]==[echo+'Build',echo+'Gate','probe']
     meta=read(prior(echo+'Build')/'built.json');skips={}
     for line in (probe/'probes.jsonl').read_text().splitlines():
