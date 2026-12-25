@@ -7,14 +7,20 @@ from fold import prior
 from host import sources,src,build
 
 
-def compile_images(labels):
+def compile_images(reference,labels):
     obs,host,ld,kept=sources()
-    assert len(set(labels))==len(labels) and labels
+    assert len(set(labels))==len(labels) and len(labels)>=2
     audit=P/'trees/laskip/experiments/phase/las_audit.cpp'
-    recipes={};lines={};drivers={};images={};flags={};originals={}
+    control=read(prior(reference+'Build')/'stride.json')
+    assert control['width']==width and control['runtime']==sha(src/'runtime.cpp') and control['observer']==sha(audit)
+    frozen=labels[0]
+    assert frozen==control['labels'][0] and set(labels[1:]).isdisjoint(control['labels'])
+    recipes={frozen:control['recipes'][frozen]};images={frozen:control['images'][frozen]}
+    for tag,h in images[frozen].items():assert sha(X/(reference+'Build')/(frozen+'-'+tag))==h
+    lines={};drivers={};flags={};originals={}
     # Validate every input against the same native model, width and plan
     # as the authorized short screen. Replay the original linker argument order.
-    for label in labels:
+    for label in labels[1:]:
         directory=prior(label+'Build');meta=read(directory/'built.json')
         assert read(prior(label+'Gate')/'passed.json')['compiled']==meta
         assert read(prior(label+'Audit')/'frame-audit.json')['ok']
@@ -52,9 +58,9 @@ def compile_images(labels):
     with ThreadPoolExecutor(4)as pool:list(pool.map(build.compile_one,jobs))
     for (label,arm),args in lines.items():
         name=label+'-'+arm;build.run(name+'-link',args);images[label][arm]=sha(OUT/name)
-    result=dict(width=width,labels=labels,recipes=recipes,images=images,inputs=originals,
+    result=dict(width=width,labels=labels,recipes=recipes,images=images,inputs=originals,reference=reference,
                 observer=sha(audit),runtime=sha(src/'runtime.cpp'))
     (E/'stride.json').write_text(json.dumps(result,indent=1))
     print('linked',width,labels,flush=True)
 
-if __name__=='__main__':compile_images(sys.argv[1:])
+if __name__=='__main__':compile_images(sys.argv[1],sys.argv[2:])

@@ -47,18 +47,35 @@ def launch(prefix,app,span,which,phase):
     build=prefix+'Build';data=read(prior(build)/'stride.json');labels=data['labels'];assert data['width']==width and 'original' not in labels
     arms=['original',*labels];audit=phase=='gate'
     spec=dict(build=build,app=app,cores=pre['cores'],reset=b.START,drain=b.spec['drain'],span=b.SPAN,images=data['images'],arms=arms)
+    frozen=labels[0];base=data['reference']
     def passed(arm):
-        doc=read(prior(prefix+'Gate'+arm)/'pass.json');assert doc['spec']==spec and doc['arm']==arm
+        old=arm in ('original',frozen)
+        directory=prior((base if old else prefix)+'Gate'+arm)
+        doc=read(directory/'pass.json');sample=directory/'runs.jsonl'
+        assert doc['arm']==arm and doc['phase']=='gate' and doc['raw']==sha(sample)
+        if old:
+            prev=doc['spec']
+            assert prev['build']==base+'Build' and prev['arms'][:2]==['original',frozen]
+            assert prev['images'][frozen]==spec['images'][frozen]
+            for key in ('app','cores','reset','drain','span'):assert prev[key]==spec[key]
+            row=json.loads(sample.read_bytes())['row']
+            assert row['argv'][1:5]==['-i',b.verified(b.src['apps'][app]),'--diff',b.verified(b.src['nemu'])]
+            assert sha(X/prev['build']/(frozen+'-checked'))==prev['images'][frozen]['checked']
+            assert row['env']['STV_FROM_RESET']==('flow' if arm=='original' else 'phase')
+            assert row['endpoint']==doc['reference']['endpoint']
+        else:assert doc['spec']==spec
         assert doc['audit']['ok'] and doc['audit']['counts']['actual_nstep_records']==b.SPAN+3
         return doc['reference']
     if audit:
-        assert which in arms;ref=None if which=='original' else passed('original');order=[(0,which)]
+        assert which in labels[1:];ref=passed('original');assert passed(frozen)==ref
+        order=[(0,which)]
     else:
         assert which=='all';ref=passed('original');assert all(passed(arm)==ref for arm in labels)
         order=list(sequence(arms,phase))
     tag='checked' if audit else 'native';images={}
     for label in labels:
-        exe=images[label]=X/build/(label+'-'+tag);assert sha(exe)==data['images'][label][tag]
+        group=base+'Build' if label==frozen else build
+        exe=images[label]=X/group/(label+'-'+tag);assert sha(exe)==data['images'][label][tag]
     with (E/'runs.jsonl').open('x')as stream:
         for i,(block,arm)in enumerate(order):
             label=labels[0] if arm=='original' else arm;meta=data['recipes'][label];oracle=None
@@ -69,7 +86,6 @@ def launch(prefix,app,span,which,phase):
                 if ref:oracle['LAS_ORACLE']=str(P/ref['folder'])
             mode='flow' if arm=='original' else 'phase';folder=E/f'{i:02}-{arm}'
             row=start(images[label],app,mode,folder,b.SPAN,oracle)
-            if ref is None:ref=dict(endpoint=row['endpoint'],folder=row['folder'])
             assert ref['endpoint']==row['endpoint'],(row['endpoint'],ref['endpoint'])
             wall=row['finished']-row['issued'];span_ns=row['end']-row['begin'];assert 0<span_ns<wall
             entry=dict(width=width,case=app,phase=phase,block=block,arm=arm,cycles=b.SPAN,wall_ns=wall,span_ns=span_ns,row=row)
@@ -82,6 +98,10 @@ def launch(prefix,app,span,which,phase):
                 assert check['counts']['actual_enabled_nstep']==calls
                 for i,(tick,n,enabled,_) in enumerate(struct.iter_unpack('<4Q',(folder/'nstep.bin').read_bytes())):
                     assert (tick,n,enabled)==(b.START+1+i,int(i>0),1),(tick,n,enabled)
+                if 'covenant' in meta:
+                    source=prior(base+'Gate'+frozen)/'runs.jsonl'
+                    control=P/json.loads(source.read_bytes())['row']['folder']
+                    assert (control/'reuse.tsv').read_bytes()==(folder/'reuse.tsv').read_bytes()
                 print('GATE',width,arm,check['counts'],row['endpoint'],flush=True)
             else:print('EXEC',width,phase,block,arm,f'wall {wall/1e9:.6f}s {1e6*b.SPAN/wall:.4f} kHz',flush=True)
             print(json.dumps(entry,separators=(',',':')),file=stream,flush=True)
