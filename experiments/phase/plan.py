@@ -4,6 +4,7 @@ from graphlib import TopologicalSorter
 import json, pickle, re, struct, sys
 from frontend import P, X, OUT, E, model, width, read, run, sha
 from fold import prior
+from masks import guards
 sys.path[:0]=[str(P/'trees/engine/scripts/flow'),str(P/'trees/engine/experiments/ind')]
 import graph,placement,proof
 
@@ -73,33 +74,6 @@ def schedule(g,info,cost,lanes):
         emit_table(f,'Op','plan',('{%dULL,%d,%d,%d,%d,%dULL}'%(mask,a,b,t,s,st) for t,a,b,s,mask,st in ops))
     return closure,credits,owner
 
-def guards(asm,t,direct,pred):
-    # Compare exactly the read bytes; never widen a load across a neighbour
-    # (neighbours may be written concurrently by a different worker).
-    symbol='phase_check_'+str(t)
-    print('.p2align 4\n.globl '+symbol+'\n.hidden '+symbol+'\n'+symbol+':',file=asm)
-    end=f'.Lbad{t}';count=0
-    for a,b in runs(direct):
-        while a<b:
-            n=next(n for n in (8,4,2,1) if n<=b-a)
-            k=int.from_bytes(pred[a:a+n],'little',signed=True)
-            if n==8 and not -2**31<=k<2**31:
-                print(f'movabsq ${k},%rax\ncmpq %rax,{a}(%rdi)',file=asm)
-            else:
-                op={8:'q',4:'l',2:'w',1:'b'}[n]
-                print(f'cmp{op} ${k},{a}(%rdi)',file=asm)
-            print(f'jne {end}',file=asm);count+=1;a+=n
-    print(f'movl $1,%eax\nret\n{end}:\nxorl %eax,%eax\nret',file=asm)
-    return count
-
-def runs(bs):
-    if not bs:return
-    xs=sorted(bs);a=b=xs[0]
-    for j in xs[1:]:
-        if j!=b+1:yield a,b+1;a=j
-        b=j
-    yield a,b+1
-
 def lower(reduction):
     root=X/reduction; doc=read(prior(reduction)/'fold.json');assert width==doc['width']
     assert sha(root/'prediction')==doc['prediction']
@@ -151,7 +125,8 @@ def lower(reduction):
                 else:
                     count['direct']+=1;local.update(range(a,b))
             if local:
-                direct.add(t);count['comparisons']+=guards(asm,t,local,pred)
+                print(f'.hidden phase_check_{t}',file=asm)
+                direct.add(t);count['comparisons']+=guards(asm,t,local,pred,4)
         print('.section .note.GNU-stack,"",@progbits',file=asm)
     qstarts=[0];qrows=[];spillstarts=[];index=0
     with (OUT/'expected.bin').open('xb')as patterns,(OUT/'edges.bin').open('xb')as stream:
