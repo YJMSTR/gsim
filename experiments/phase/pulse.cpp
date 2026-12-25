@@ -1,5 +1,6 @@
-// A dataflow cut, not a saved simulation. Every modeled load, store, call,
-// branch and all pointer arithmetic remain in the original function.
+// A cut contains only integer operations. A simple store may be delayed
+// within its block across disjoint loads, never across a memory barrier.
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/ADT/SetVector.h>
 #include <llvm/Bitcode/BitcodeReader.h>
 #include <llvm/Bitcode/BitcodeWriter.h>
@@ -12,6 +13,7 @@
 #include <llvm/Support/raw_ostream.h>
 #include <llvm/Transforms/Utils/BasicBlockUtils.h>
 #include <fstream>
+#include <map>
 
 using namespace llvm;
 using namespace std;
@@ -101,16 +103,20 @@ struct Cut {
             for(Value *v:i->operands())if(!isa<ConstantInt>(v) && !candidates.contains(dyn_cast<Instruction>(v)))inputs.insert(v);
             for(Use &u:i->uses())if(!candidates.contains(cast<Instruction>(u.getUser()))){outputs.insert(i);replace.push_back(&u);}
         }
-        return !outputs.empty() && !inputs.empty() && nodes.size()>=12*(inputs.size()+outputs.size());
+        return !outputs.empty() && !inputs.empty() && nodes.size()>=10*(inputs.size()+outputs.size());
     }
-    bool build(unsigned ordinal,ostream &log){
+    bool build(unsigned ordinal,ostream &log,ArrayRef<StoreInst*> pending={}){
         Function &f=*end->getFunction();Module &m=*f.getParent();auto &c=m.getContext();
         Format key(inputs),payload(outputs);
         unsigned stride=1+key.words+payload.words;
-        if(stride>64 || nodes.size()<48*stride)return false;
-        unsigned entries=nodes.size()>=2048?64:nodes.size()>=768?16:4;
-        while(entries*stride>2048)entries/=2;
-        string tag=f.getName().str()+"_p"+to_string(ordinal);
+        if(stride>128 || nodes.size()<1024 || nodes.size()<64*stride)return false;
+        unsigned entries=nodes.size()>=4096?512:64;
+        while(entries*stride>16384)entries/=2;
+        // Users of the cut include all pending stores. Delay only after
+        // acceptance; the fallback decomposition retains the original order.
+        for(auto *st:pending)st->moveBefore(end->getIterator());
+        if(!pending.empty())end=pending.front();
+        string tag=f.getName().str()+"_arc"+to_string(ordinal);
         IRBuilder<> b(end);
         auto *u64=b.getInt64Ty();auto *ptr=b.getPtrTy();
         auto *ty=ArrayType::get(u64,stride*entries);
@@ -132,8 +138,15 @@ struct Cut {
         cold.CreateStore(cold.getInt64(1),slot);cold.CreateRetVoid();
         f.removeFnAttr(Attribute::Memory);f.removeFnAttr(Attribute::Speculatable);
         auto packed=key.pack(b);
-        Value *hash=b.getInt64(0);
-        for(Value *word:packed)hash=b.CreateXor(b.CreateMul(hash,b.getInt64(0x100000001b3ULL)),word);
+        // The index is not a certificate. Keep four independent dependency
+        // chains on long keys; every full word is still compared below.
+        Value *part[4]={};
+        for(unsigned j=0;j<packed.size();++j){
+            auto &h=part[j%4];
+            h=h?b.CreateXor(b.CreateMul(h,b.getInt64(0x100000001b3ULL)),packed[j]):packed[j];
+        }
+        Value *hash=part[0];
+        for(unsigned j=1;j<4;++j)if(part[j])hash=b.CreateXor(hash,b.CreateMul(part[j],b.getInt64(2*j+1)));
         hash=b.CreateMul(hash,b.getInt64(0x9e3779b97f4a7c15ULL));
         Value *index=b.CreateLShr(hash,64-Log2_32(entries));
         auto *pos=b.CreateGEP(u64,storage,b.CreateMul(index,b.getInt64(stride)));
@@ -151,15 +164,66 @@ struct Cut {
         auto *audit=m.getGlobalVariable("pulse_audit");
         if(!audit)audit=new GlobalVariable(m,b.getInt8Ty(),true,GlobalValue::ExternalLinkage,nullptr,"pulse_audit");
         auto *want=b.CreateIsNotNull(b.CreateLoad(b.getInt8Ty(),audit));
-        auto *test=SplitBlockAndInsertIfThen(b.CreateAnd(want,b.CreateNot(miss)),end->getIterator(),false,MDBuilder(c).createBranchWeights(1,10000));
+        auto *test=SplitBlockAndInsertIfThen(want,end->getIterator(),false,MDBuilder(c).createBranchWeights(1,10000));
         IRBuilder<> dbg(test);
-        auto *verify=cast<Function>(m.getOrInsertFunction("pulse_check",FunctionType::get(b.getVoidTy(),{ptr,ptr,b.getInt32Ty()},false)).getCallee());
-        dbg.CreateCall(verify,{pos,calc,dbg.getInt32(stride)});
+        auto *verify=m.getOrInsertFunction("arc_check",FunctionType::get(b.getVoidTy(),{ptr,ptr,b.getInt32Ty(),b.getInt32Ty()},false)).getCallee();
+        dbg.CreateCall(cast<Function>(verify),{pos,calc,dbg.getInt32(stride),dbg.CreateZExt(miss,b.getInt32Ty())});
         b.SetInsertPoint(end);
         decoded.clear();payload.unpack(b,pos,1+key.words,decoded);
         for(Use *u:replace)u->set(decoded.lookup(u->get()));
         log<<tag<<' '<<nodes.size()<<' '<<inputs.size()<<' '<<outputs.size()<<' '<<key.words<<' '<<payload.words<<' '<<entries<<'\n';
         return true;
+    }
+};
+
+struct Region {
+    Function &fn;
+    unsigned &count;
+    ostream &log;
+    SmallVector<Instruction*> window;
+    SmallVector<StoreInst*> pending;
+    // Non-overlapping half-open ranges of pending writes.
+    map<uint64_t,uint64_t> writes;
+    bool range(Value *ptr,Type *ty,uint64_t &a,uint64_t &b){
+        int64_t off=0;
+        auto &dl=fn.getDataLayout();
+        if(GetPointerBaseWithConstantOffset(ptr,off,dl)!=fn.getArg(0)||off<0)return false;
+        a=off;b=a+dl.getTypeStoreSize(ty).getFixedValue();
+        return b>a;
+    }
+    bool append(Instruction *i){
+        if(i->isTerminator()||isa<CallBase>(i)||isa<PHINode>(i)||isa<FenceInst>(i))return false;
+        // An address derived from an arithmetic result is a *user* of
+        // the cut. End before the GEP, so that its SSA index is an output,
+        // rather than pinning its entire transitive fan-in in the hot path.
+        if(auto *gep=dyn_cast<GetElementPtrInst>(i);gep&&!gep->hasAllConstantIndices())return false;
+        uint64_t a,b;
+        if(auto *st=dyn_cast<StoreInst>(i)){
+            if(!st->isSimple()||!range(st->getPointerOperand(),st->getValueOperand()->getType(),a,b))return false;
+            auto it=writes.lower_bound(a);
+            if(it!=writes.begin()&&prev(it)->second>=a)--it;
+            while(it!=writes.end()&&it->first<=b){
+                a=min(a,it->first);b=max(b,it->second);it=writes.erase(it);
+            }
+            writes.emplace(a,b);pending.push_back(st);
+            return true;
+        }
+        if(auto *ld=dyn_cast<LoadInst>(i)){
+            if(!ld->isSimple())return false;
+            if(!pending.empty()){
+                if(!range(ld->getPointerOperand(),ld->getType(),a,b))return false;
+                auto it=writes.lower_bound(b);
+                if(it!=writes.begin()&&prev(it)->second>a)return false;
+            }
+        }else if(i->mayReadOrWriteMemory()||i->mayHaveSideEffects())return false;
+        window.push_back(i);return true;
+    }
+    void flush(Instruction *end){
+        if(isa<GetElementPtrInst>(end) && window.size()>=1024){
+            Cut all(end);
+            if(all.collect(window)&&all.build(count,log,pending))++count;
+        }
+        window.clear();pending.clear();writes.clear();
     }
 };
 
@@ -170,14 +234,20 @@ static void transform(string path,string out){
     ofstream log(out+".cuts");unsigned count=0;
     for(Function &f:*mod){
         if(f.isDeclaration() || !f.getName().starts_with("phase_body_") || f.getName().ends_with("_calc"))continue;
-        SmallVector<Instruction*> win;SmallVector<Instruction*> linear;
-        for(Instruction &i:instructions(f))linear.push_back(&i);
-        for(auto *i:linear){
-            if(i->isTerminator() || i->mayWriteToMemory() || isa<CallBase>(i) || isa<PHINode>(i)){
-                Cut cut(i);if(cut.collect(win) && cut.build(count,log))++count;
-                win.clear();
-            }else win.push_back(i);
+        // Existing Pulse cuts retain their own key, table and validation.
+        // Do not transform their generated call sites or storage accesses.
+        bool cut=false;
+        for(Instruction &i:instructions(f)){
+            if(auto *call=dyn_cast<CallBase>(&i)){
+                Function *callee=call->getCalledFunction();
+                if(callee&&callee->getName()=="pulse_check"){cut=true;break;}
+            }
         }
+        if(cut)continue;
+        Region region{f,count,log};
+        SmallVector<Instruction*> linear;
+        for(Instruction &i:instructions(f))linear.push_back(&i);
+        for(auto *i:linear)if(!region.append(i))region.flush(i);
     }
     log.close();if(!log)report_fatal_error("cut log");
     if(!count)return;
