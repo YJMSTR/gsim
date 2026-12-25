@@ -82,10 +82,22 @@ def program(calibration,mode):
     plan=X/meta['plan'];assert sha(plan/'all.bin')==meta['needs'] and read(prior(meta['plan'])/'witness.json')['check']['ok']
     cost=[(sum(row)+2*max(row))//4 for row in zip(*(v['cost'] for v in prof['apps'].values()),strict=True)]
     g,info,old,lanes=graph_data();assert len(cost)==len(old) and width%8==0 and len(prof['apps'])==2
-    placed,stats=mosaic(g,info,lanes,cost,mode)
+    reference,depth=mode.split(':');depth=int(depth)
+    reference_meta=read(prior(reference+'Build')/'built.json')
+    assert read(prior(reference+'Gate')/'passed.json')['compiled']==reference_meta
+    assert read(prior(reference+'Audit')/'frame-audit.json')['ok']
+    assert reference_meta['mosaic']['source']==echo and reference_meta['mosaic']['calibration']==calibration
+    assert reference_meta['mosaic']['mode']=='domain'
+    placed,stats=mosaic(g,info,lanes,cost,'domain')
+    ref=read(prior(reference_meta['plan'])/'dispatch.json')
+    assert ref['lanes']==[[[t,1]for t in lane]for lane in placed]
     # Lower from the complete original graph and check the executable
     # masks/credits. Proving the scoring model alone would not suffice.
-    schedule(g,info,cost,placed);print(stats,flush=True)
+    schedule(g,info,cost,placed,retire=depth)
+    summary=read(E/'witness.json')['retirement']
+    stats['weave']=dict(parent=reference,depth=depth,before=len(ref['waits']),
+                        waits=summary['waits'],publish=summary['publish'],credits=summary['credits'])
+    print(stats['weave'],flush=True)
     (OUT/'all.bin').symlink_to(plan/'all.bin');(E/'schedule.json').write_text(json.dumps(dict(stats=stats,cost=cost)))
     obs,host,ld,kept=sources();assert kept==meta['kept']
     def compile_one(tag):

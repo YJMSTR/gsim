@@ -44,8 +44,18 @@ def emit_table(f,kind,name,items):
     for v in items:print(str(v)+',',file=f)
     print('};',file=f)
 
-def schedule(g,info,cost,lanes):
-    n=len(cost);order,edges=placement.reduce_edges(g.parents)
+def schedule(g,info,cost,lanes,*,retire=None):
+    n=len(cost);graph=g.parents
+    if retire is not None:
+        assert 1<=retire<=16
+        graph=[set(row) for row in g.parents]
+        # Distances [k+1, 2k+1] generate the entire required prefix by
+        # transitivity. Keep the real 16-wide machine: shorter constraints
+        # are enforced by its ordinary local masks, not assumed at runtime.
+        for lane in lanes:
+            for i in range(retire+1,len(lane)):
+                graph[lane[i]].update(lane[max(0,i-2*retire-1):i-retire])
+    order,edges=placement.reduce_edges(graph)
     closure=[0]*n;credits=g.state.copy();owner=[-1]*n;rank=[0]*n
     for w,lane in enumerate(lanes):
         for t in lane:assert owner[t]<0;owner[t]=w
@@ -59,6 +69,14 @@ def schedule(g,info,cost,lanes):
               ops=[(i,*row[1:]) for i,row in enumerate(ops)])
     assert [row[0] for row in ops]==ordered
     report=proof.check(g,info,'normal',plan,[]);assert report['check']['ok']
+    if retire is not None:
+        # Validate against the *unmodified* DAG above. Independently check
+        # the stronger local order used to remove waits and state credits.
+        from dataclasses import replace
+        extra=proof.check(replace(g,parents=graph),info,'normal',plan,[])
+        assert extra['check']['ok']
+        report['retirement']=dict(depth=retire,waits=len(waits),publish=len(slots),
+                                  credits=sum(row[-1].bit_count() for row in ops),expanded=extra)
     (E/'witness.json').write_text(json.dumps(report,indent=1))
     (E/'dispatch.json').write_text(json.dumps(plan,separators=(',',':')))
     with (OUT/'schedule.inc').open('x')as f:
