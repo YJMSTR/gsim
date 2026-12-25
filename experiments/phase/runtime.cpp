@@ -23,6 +23,7 @@ struct Edge {unsigned off;uint16_t target;Byte expected,pad;};
 static_assert(sizeof(Edge)==8);
 #include "schedule.inc"
 #include "selected.inc"
+#include "cambium.inc"
 static_assert(W==Model::kMtWorkerCount && N==Model::kMtBubbleTaskCount);
 extern "C" {
 extern const Byte ph_expected[];
@@ -103,7 +104,7 @@ inline void deferred(Model* d,unsigned t){
 template<bool Profile>void execute(Model* d,unsigned w,U gen){
     auto &stats=counters[w]; U started=0,updated=0;
     if constexpr(Profile)started=now();
-    (d->*update[w])();
+    bank_step[w](d);
     if constexpr(Profile){updated=now();stats.bank+=updated-started;}
     for(unsigned i=qbegin[w];i<qbegin[w+1];++i){
         const auto &r=qrows[i];
