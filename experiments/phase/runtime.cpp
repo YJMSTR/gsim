@@ -23,6 +23,7 @@ struct Edge {unsigned off;uint16_t target;Byte expected,pad;};
 static_assert(sizeof(Edge)==8);
 #include "schedule.inc"
 #include "selected.inc"
+#include "weft.inc"
 static_assert(W==Model::kMtWorkerCount && N==Model::kMtBubbleTaskCount);
 extern "C" {
 extern const Byte ph_expected[];
@@ -134,15 +135,16 @@ template<bool Profile>void execute(Model* d,unsigned w,U gen){
             if constexpr(Profile)++stats.local;
         }
         if constexpr(Profile){checked=now();stats.checks+=checked-start;taskStats[t].check+=checked-start;}
-        if(ok){
 #ifdef IND_AUDIT
-            validate(d,t);
+        if(ok)validate(d,t);
 #endif
-            run(d);
-        }else{
-            (d->*original[t])();
-            if(run && spill[t]!=spill[t+1])invalidate(bytes(d),spill[t],spill[t+1],gen);
+        if(!run_weft(d,t,gen)){
+            if(ok)run(d);
+            else (d->*original[t])();
         }
+        // A full-width implementation does not discharge PH promises for
+        // other tasks. Propagate the same failure edges as the original.
+        if(!ok && run && spill[t]!=spill[t+1])invalidate(bytes(d),spill[t],spill[t+1],gen);
         deferred(d,t);
         if constexpr(Profile){
             U elapsed=now()-checked; stats.issue+=elapsed;stats.fast+=ok;stats.dense+=!run;stats.miss+=run&&!ok;
