@@ -64,6 +64,67 @@ task size and synchronization costs vary with the circuit and input activity.
 The post-link experiment at `68d36ccd48` required a frozen model. Its results
 are **not** measurements of this native generator.
 
+## Optional: re-place a ready model and forward next-cycle work
+
+`scripts/flow/flow.py` consumes an **unmodified generated model directory**
+from `ready` (2–64 workers, native lookahead 1–64). It needs Python 3.10+.
+Use a new output directory and recompile **all** objects including the driver:
+both the release slots and field layout can change. Nothing changes for plain
+`--mt-scheduler=ready`.
+
+Continuing the included memory example, collect one task-cost profile, then
+build and run a second binary. Keep profiling off during timing.
+
+```bash
+GSIM_MT_BUBBLE_PROFILE=1 GSIM_MT_BUBBLE_TASKTIMES="$OUT/cost.csv" "$OUT/emu"
+python3 scripts/flow/flow.py "$OUT" "$OUT-flow" --profile "$OUT/cost.csv" \
+  --cluster 1 --window 16 --carry 256
+clang++ -std=c++17 -O1 -Wno-parentheses-equality -pthread -I"$OUT-flow" \
+  "$OUT-flow"/*.cpp test/mt-memory-commit.cpp -o "$OUT-flow/emu"
+"$OUT-flow/emu"
+```
+
+- Omit `--profile` for static costs. A profile must come from the **same
+  original task graph**, not necessarily the same workload. `--cluster`
+  is the number of consecutive workers sharing a cache (1 if unknown).
+  `--window` controls independent work issued past a blocked task (1–63).
+- On a small shared cache try `--stream --prefetch 5`. `--stream` emits
+  **whole task definitions** in the new worker order, leaving each task's
+  statements intact. `--prefetch N` hints the first 4 KiB of code N positions
+  ahead on the same worker (x86-64 ELF, 1–63). It does not run that task or
+  read simulated state. Both options are off by default: compare on the same
+  CPU set and NUMA node, since prefetch can waste bandwidth on larger hosts.
+- `--selects` can shrink long runs of clear-priority array writes. It only
+  matches constant indices, constant clear/set results and initialized unsigned
+  scalar conditions and fallback values. The mask keeps the full fallback
+  value, not just its low bit. `stats.selects` counts transformed stores.
+- Placement retains original compute dependencies, local wait masks, distant
+  local predecessors, state credits and ordered external calls. Consecutive
+  black boxes can be placed together with `--calls runs` to avoid inter-core
+  handoffs. This never skips a call. Opt in only if the implementations are
+  independent of worker identity, thread-local state and deferred logging;
+  the default `--calls keep` preserves the original callback workers.
+  Only the generated port and step interfaces are supported; do not depend
+  on addresses of internal fields. `--no-pack` keeps their original order.
+- Without `--carry`, this is a within-cycle scheduler. A positive value
+  requests next-cycle forwarding for pure register-fed roots above that
+  estimated cost (ns with a profile). Placement of current-cycle tasks is
+  unchanged. Each forwarded root uses a tail slot on its own worker. Once
+  this cycle's readers and next-state writers finish, the slot can evaluate
+  from D before the join, including during a lookahead opportunity. The next step
+  rechecks every Q input and falls back to normal evaluation on any mismatch.
+  Exposed ports, RAM updates, callbacks and host feedback stay at their normal
+  boundaries. A live asynchronous replay path disables forwarding. For
+  `RANDOMIZE_INIT`, use `--no-pack` and omit `--carry`.
+- Check `flow.json` for the actual schedule and `stats.temporal.count` for
+  selected roots (possibly zero). Compile with `-DGSIM_MT_CARRY_DIAG` for
+  execution counts, not for timing. The schedule needs no change to DiffTest;
+  the temporal window is independent of reference comparison frequency.
+  Check correctness on your workloads before measuring. The added waits,
+  layout changes and input checks are not profitable on every model.
+
+`python3 test/test_mt_flow.py` exercises the transform and generated models.
+
 <details>
 <summary>Historical XiangShan HEFT reference (not the ready scheduler)</summary>
 
