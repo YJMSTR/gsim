@@ -19,11 +19,13 @@ def profile(train):
     ev=prior(train)
     ones=zeros=0
     spec=read(P/'protocol.json')
-    first=read(ev/'calibration.json')['early']
+    second=read(ev/'calibration.json')['early']
+    first=read(prior(second)/'calibration.json')['early']
     layout=(ev/'layout.txt').read_bytes()
-    assert first!=train and layout==(prior(first)/'layout.txt').read_bytes()
+    assert len({first,second,train})==3
     end=int(layout.splitlines()[0].split()[2]); summary=[]
-    for factor,stage in enumerate((first,train),1):
+    for factor,stage in ((1,first),(2,second),(8,train)):
+        assert layout==(prior(stage)/'layout.txt').read_bytes()
         for name in spec['apps']:
             desc=read(prior(stage)/(name+'.json')); assert desc['width']==width
             assert int(desc['argv'][-1])+spec['drain']==factor*spec['warm']
@@ -35,8 +37,8 @@ def profile(train):
             with bits.open('rb')as f:
                 ones |= int.from_bytes(f.read(end),'little'); zeros |= int.from_bytes(f.read(end),'little')
         summary.append(dict(stage=stage,stable_bits=(ones^zeros).bit_count(),observed=(ones|zeros).bit_count()))
-    assert summary[0]['observed']==summary[1]['observed']
-    assert summary[0]['stable_bits']>=summary[1]['stable_bits']
+    assert all(a['observed']==b['observed'] and a['stable_bits']>=b['stable_bits']
+               for a,b in zip(summary,summary[1:]))
     (E/'intersection.json').write_text(json.dumps(summary,indent=1))
     print('assumptions',summary,flush=True)
     # Unobserved arrays have neither a zero nor a one; neither is a candidate.

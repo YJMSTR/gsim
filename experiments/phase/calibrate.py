@@ -1,4 +1,4 @@
-"""Obtain a disjoint second sample from every calibration workload."""
+"""Take a new holdout interval well after both prior calibration windows."""
 import os, sys
 from frontend import E, width, read
 from fold import prior
@@ -11,8 +11,11 @@ def calibrate(host, early):
     before=prior(early)
     assert b.spec['drain']==4 and b.spec['warm']>=8192
     assert b.START==b.spec['reset']+b.spec['warm']
-    # Keep the exact instrumented executable, cycle semantics and NEMU policy.
-    b.spec['warm']*=2
+    # Keep both preceding joint samples. Grow the observation horizon
+    # geometrically without turning the timed trials into calibration input.
+    earlier=read(before/'calibration.json')
+    assert earlier['host']==host and earlier['warm']==2*b.spec['warm']
+    b.spec['warm']=4*earlier['warm']
     b.START=b.spec['reset']+b.spec['warm']
     train(host)
     assert (E/'layout.txt').read_bytes()==(before/'layout.txt').read_bytes()
