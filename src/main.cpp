@@ -167,8 +167,9 @@ static void printUsage(const char* ProgName) {
             << "                                   Weight for cross-MTask nodes in worker cost (default: 16).\n"
             << "      --mt-schedule-comm-node-weight=[num]\n"
             << "                                   Communication cost per cross-worker node (default: 20).\n"
-            << "      --mt-scheduler=heft|list|rheft Worker assignment algorithm (default: heft).\n"
+            << "      --mt-scheduler=heft|list|rheft|ready (default: heft).\n"
             << "                                   rheft enables lowered replication-aware HEFT.\n"
+            << "                                   ready uses static HEFT with shared publications and state dependencies.\n"
             << "      --mt-replication-max-ops=N  rheft cone operation budget (default: 3).\n"
             << "      --mt-replication-min-fanout=N rheft root-node fanout threshold (default: 2).\n"
             << "      --mt-lookahead-window=[num]   Ready-task lookahead window when the chain head blocks (default: 0, 0 disables).\n"
@@ -357,8 +358,8 @@ static char* parseCommandLine(int argc, char** argv) {
                   break;
                 case OPT_MT_SCHEDULER:
                   if (strcmp(optarg, "heft") != 0 && strcmp(optarg, "list") != 0 &&
-                      strcmp(optarg, "rheft") != 0) {
-                    fprintf(stderr, "Error: --mt-scheduler expects heft, list or rheft, got '%s'.\n", optarg);
+                      strcmp(optarg, "rheft") != 0 && strcmp(optarg, "ready") != 0) {
+                    fprintf(stderr, "Error: --mt-scheduler expects heft, list, rheft or ready, got '%s'.\n", optarg);
                     printUsage(argv[0]);
                     std::cout.flush();
                     fflush(nullptr);

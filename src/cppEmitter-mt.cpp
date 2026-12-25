@@ -11,6 +11,7 @@
 #include <cstdlib>
 #include <map>
 #include <set>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -25,6 +26,11 @@ int positiveEnv(const char* name, int fallback) {
   return errno == 0 && end != value && *end == '\0' && parsed > 0 && parsed <= INT_MAX
              ? static_cast<int>(parsed)
              : fallback;
+}
+
+bool useLocalMask() {
+  return globalConfig.MtScheduler == "ready" && globalConfig.MtLookaheadWindow > 0 &&
+         globalConfig.MtLookaheadWindow <= 64;
 }
 
 int resetChunkSize() {
@@ -82,7 +88,38 @@ bool CppEmitterMt::enabled() const { return enabled_; }
 
 void CppEmitterMt::prepare() {
   if (!enabled()) return;
+  // Record the distinction before mergeResetAll lowers async to edge resets.
+  std::unordered_set<Node*> async;
+  for (Node* reg : graph_.regsrc)
+    if (reg->reset == ASYRESET) async.insert(reg);
   MtTaskPartitioner::build(graph_, static_cast<MtTaskPlan&>(*this), targetTasks_);
+
+  // There is no previous compute phase before the first edge. Settle pure
+  // scalar reset cones from the actual inputs, including asynchronous reset
+  // values feeding other resets. Never advance D, call a device or read RAM.
+  std::unordered_map<Node*, bool> settled;
+  auto visit = [&](auto&& self, Node* node) -> bool {
+    if (node->status == CONSTANT_NODE || node->type == NODE_INP) return true;
+    if (node->status != VALID_NODE || node->isArray()) return false;
+    if (node->type == NODE_REG_SRC) {
+      if (!async.count(node)) return true;
+      if (!node->resetTree) return false;
+    } else if (node->type != NODE_OTHERS && node->type != NODE_OUT) {
+      return false;
+    }
+    auto inserted = settled.emplace(node, false);
+    if (!inserted.second) return inserted.first->second;
+    std::set<Node*> inputs;
+    if (node->type == NODE_REG_SRC) node->resetTree->getRelyNodes(inputs);
+    else for (ExpTree* tree : node->assignTree) tree->getRelyNodes(inputs);
+    std::vector<Node*> ordered(inputs.begin(), inputs.end());
+    std::sort(ordered.begin(), ordered.end(), [](Node* a, Node* b) { return a->id < b->id; });
+    for (Node* input : ordered) if (!self(self, input)) return false;
+    initialResetOrder_.push_back(node);
+    settled[node] = true;
+    return true;
+  };
+  for (SuperNode* reset : graph_.allReset) visit(visit, reset->resetNode);
   MtTaskLowerer::generateStmtTrees(graph_, static_cast<MtTaskPlan&>(*this));
   MtWorkerBuilder::build(graph_, static_cast<MtTaskPlan&>(*this), static_cast<MtWorkerPlan&>(*this),
                          workerCount_, resetChunk_);
@@ -142,6 +179,44 @@ void CppEmitterMt::writeTaskPhaseReport() const {
   }
   Assert(std::fclose(phases) == 0, "cannot finish MTask phase report");
   Assert(std::fclose(members) == 0, "cannot finish state MTask member report");
+
+  // Export the actual DAG, not the truncated masks in the dispatch tables.
+  // A different placement may turn a distant local edge into a remote wait.
+  if (!stateCredits_ || !useLocalMask()) return;
+  const std::string path = globalConfig.OutputDir + "/mt-schedule.csv";
+  FILE* schedule = std::fopen(path.c_str(), "w");
+  Assert(schedule != nullptr, "cannot open ready schedule");
+  fprintf(schedule, "task,worker,fixed,state,parents,scalars\n");
+  for (const auto& chain : workerTasks_) {
+    for (int id : chain) {
+      const Task& task = tasks_[id];
+      std::set<int> parents(task.predecessors.begin(), task.predecessors.end());
+      for (int position : task.localWaits) parents.insert(chain[position]);
+      // Retain implicit state credits when a task moves off its original owner.
+      uint64_t state = uint64_t{1} << task.owner;
+      for (int slot : task.waits) {
+        if (slot < workerCount_) state |= uint64_t{1} << slot;
+      }
+      const bool fixed = task.kind != MtTaskKind::Normal ||
+          std::any_of(task.members.begin(), task.members.end(), [this](Node* node) {
+            return node->type == NODE_SPECIAL || node->type == NODE_WRITER ||
+                   node->type == NODE_READWRITER || isSparseRegisterDestination(node);
+          });
+      fprintf(schedule, "%d,%d,%d,%llu,", id, task.owner, fixed,
+              static_cast<unsigned long long>(state));
+      for (int parent : parents) fprintf(schedule, " %d", parent);
+      fputc(',', schedule);
+      // Only ordinary named scalars can carry a constant-store certificate.
+      // The compiler's record layout supplies offsets and storage widths.
+      for (Node* node : task.members) {
+        if (node->type == NODE_OTHERS && node->status == VALID_NODE && !node->isArray() &&
+            !isTaskLocal(node) && !isWorkerLocal(node))
+          fprintf(schedule, " %s", node->name.c_str());
+      }
+      fputc('\n', schedule);
+    }
+  }
+  Assert(std::fclose(schedule) == 0, "cannot finish ready schedule");
 }
 
 bool CppEmitterMt::isTaskLocal(Node* node) const {
@@ -263,16 +338,19 @@ void CppEmitterMt::emitClassMembers(FILE* header) const {
   if (!enabled()) return;
   fprintf(header, "static constexpr int kMtWorkerCount = %d;\n", workerCount_);
   fprintf(header, "static constexpr int kMtStateTaskCount = %zu;\n", stateTasks_.size());
-  fprintf(header, "struct MtReadyToken { std::atomic<uint8_t> value{0}; };\n");
+  fprintf(header, "struct %sMtReadyToken { std::atomic<uint8_t> value{0}; };\n",
+          globalConfig.MtScheduler == "ready" ? "alignas(64) " : "");
   fprintf(header, "struct alignas(64) MtDoneFlag { std::atomic<uint8_t> parity{0}; };\n");
-  fprintf(header, "struct MtDispatch { void (S%s::*fn)(); uint32_t taskId, waitBegin, waitEnd, storeBegin, storeEnd, localWaitBegin, localWaitEnd; };\n",
-          graph_.name.c_str());
+  fprintf(header, "struct MtDispatch { void (S%s::*fn)(); uint32_t taskId, waitBegin, waitEnd, storeBegin, storeEnd; %s; };\n",
+          graph_.name.c_str(), useLocalMask() ? "uint64_t localMask" : "uint32_t localWaitBegin, localWaitEnd");
   fprintf(header, "alignas(64) MtReadyToken mtReadyTokens[%d];\n", readySlotCount_);
   fprintf(header, "MtDoneFlag mtDoneFlags[%d];\n", std::max(1, workerCount_ - 1));
   fprintf(header, "std::vector<MtDeferredEvent> mtDeferredEventsByWorker[%d];\n",
           workerCount_);
-  fprintf(header, "MtDoneFlag mtStateDoneFlags[%d];\n", std::max(1, workerCount_ - 1));
-  fprintf(header, "MtDoneFlag mtStateReady;\n");
+  if (!stateCredits_) {
+    fprintf(header, "MtDoneFlag mtStateDoneFlags[%d];\n", std::max(1, workerCount_ - 1));
+    fprintf(header, "MtDoneFlag mtStateReady;\n");
+  }
   fprintf(header, "std::vector<std::thread> mtThreads;\n");
   fprintf(header, "alignas(64) std::atomic<uint64_t> mtGeneration{0};\n");
   fprintf(header, "alignas(64) std::atomic<int> mtReadyWorkers{0};\n");
@@ -289,6 +367,13 @@ void CppEmitterMt::emitClassMembers(FILE* header) const {
             "                                    uint32_t mtCaBitBase, int mtCaActive) {\n"
             "  unsigned char* mtCaD = (unsigned char*)mtCaDst;\n"
             "  const unsigned char* mtCaS = (const unsigned char*)mtCaSrc;\n"
+            "#ifdef GSIM_MT_SPECIALIZE\n"
+            "  if (!mtCaActive && !mtCaDirty) {\n"
+            "    extern void mtCommitBanks(unsigned char*, const unsigned char*, unsigned);\n"
+            "    mtCommitBanks(mtCaD, mtCaS, mtCaBytes);\n"
+            "    return;\n"
+            "  }\n"
+            "#endif\n"
             "  unsigned mtCaOff = 0;\n"
             "  for (; mtCaOff + 64 <= mtCaBytes; mtCaOff += 64) {\n"
             "    if (__builtin_memcmp(mtCaD + mtCaOff, mtCaS + mtCaOff, 64) == 0) continue;\n"
@@ -346,6 +431,19 @@ void CppEmitterMt::emitClassMembers(FILE* header) const {
           "unsigned long long mtBubbleCycleHist[64] = {};\n");
   fprintf(header, "void mtBpTick(int worker, int bucket);\n");
   fprintf(header, "void mtBpReport();\n");
+  if (stateCredits_ && useLocalMask()) {
+    // Keep the header layout identical in the host, profiler and optimized
+    // objects. Only the optional build invokes the extension methods.
+    fprintf(header,
+            "struct MtExtension {\n"
+            "  virtual ~MtExtension() = default;\n"
+            "  void (*sample)(S%s*) = nullptr;\n"
+            "  void (*execute)(S%s*, int) = nullptr;\n"
+            "};\n"
+            "MtExtension* mtExtension = nullptr;\n"
+            "void mtInstallExtension();\n",
+            graph_.name.c_str(), graph_.name.c_str());
+  }
   for (const StateUpdate& update : stateTasks_) {
     fprintf(header, "struct MtRegisterBlockW%d {\n", update.owner);
     if (update.registers.empty()) {
@@ -412,13 +510,15 @@ void CppEmitterMt::emitClassMembers(FILE* header) const {
   }
   fprintf(header, "static const uint32_t mtWaitSlots[%zu];\n", std::max<size_t>(1, waitSlots_.size()));
   fprintf(header, "static const uint32_t mtStoreSlots[%zu];\n", std::max<size_t>(1, storeSlots_.size()));
-  fprintf(header, "static const uint32_t mtLocalWaitSlots[%zu];\n",
-          std::max<size_t>(1, localWaitSlots_.size()));
+  if (!useLocalMask())
+    fprintf(header, "static const uint32_t mtLocalWaitSlots[%zu];\n",
+            std::max<size_t>(1, localWaitSlots_.size()));
   for (int worker = 0; worker < workerCount_; ++worker) {
     fprintf(header, "static const MtDispatch mtDispatchW%d[%zu];\n", worker,
             std::max<size_t>(1, workerTasks_[static_cast<size_t>(worker)].size()));
   }
   fprintf(header, "void mtInit();\nvoid mtStart();\nvoid mtStopWorkers();\n");
+  if (!initialResetOrder_.empty()) fprintf(header, "void mtSettleInitialResets();\n");
   fprintf(header, "void mtWorkerLoop(int worker);\nvoid mtRunWorker(int worker, uint8_t parity);\n");
   if (lookaheadWindow_ > 0) {
     fprintf(header,
@@ -622,6 +722,26 @@ void CppEmitterMt::emitDefinitions() {
     emitAsyncResetFunction(reset);
   }
 
+  if (!initialResetOrder_.empty()) {
+    emitText(0, true, "void " + className + "::mtSettleInitialResets() {\n");
+    for (Node* node : initialResetOrder_) {
+      if (isTaskLocal(node) || isWorkerLocal(node))
+        emitText(1, false, nodeDeclaration(node) + "{};\n");
+      StmtTree tree;
+      tree.root = new StmtNode(OP_STMT_SEQ);
+      auto append = [&](ExpTree* expr) {
+        std::vector<int> prev, path;
+        tree.mergeExpTree(expr, prev, path, node);
+      };
+      if (node->type == NODE_REG_SRC) append(node->resetTree);
+      else for (ExpTree* expr : node->assignTree) append(expr);
+      std::vector<InstInfo> instructions;
+      tree.compute(instructions);
+      emitInstructions(instructions, 1);
+    }
+    emitText(0, false, "}\n");
+  }
+
   std::vector<int> taskEmissionOrder;
   taskEmissionOrder.reserve(tasks_.size());
   if (lookaheadWindow_ > 0) {
@@ -690,7 +810,8 @@ void CppEmitterMt::emitDefinitions() {
   };
   emitArray("uint32_t", "mtWaitSlots", waitSlots_);
   emitArray("uint32_t", "mtStoreSlots", storeSlots_);
-  emitArray("uint32_t", "mtLocalWaitSlots", localWaitSlots_);
+  const bool masked = useLocalMask();
+  if (!masked) emitArray("uint32_t", "mtLocalWaitSlots", localWaitSlots_);
 
   for (int worker = 0; worker < workerCount_; ++worker) {
     const std::vector<int>& chain = workerTasks_[static_cast<size_t>(worker)];
@@ -699,16 +820,29 @@ void CppEmitterMt::emitDefinitions() {
                        std::to_string(worker) + "[" +
                        std::to_string(std::max<size_t>(1, dispatchCount)) + "] = {\n";
     if (dispatchCount == 0) {
-      text += "  {nullptr, 0, 0, 0, 0, 0, 0, 0}\n";
+      text += "  {}\n";
     } else {
-      for (int taskId : chain) {
+      for (size_t position = 0; position < chain.size(); ++position) {
+        const int taskId = chain[position];
         const Task& task = tasks_[static_cast<size_t>(taskId)];
         text += "  {&" + className + "::mtTask" + std::to_string(taskId) + "," +
                 std::to_string(taskId) + "," +
                 std::to_string(task.waitBegin) + "," + std::to_string(task.waitEnd) + "," +
-                std::to_string(task.storeBegin) + "," + std::to_string(task.storeEnd) + "," +
-                std::to_string(task.localWaitBegin) + "," +
-                std::to_string(task.localWaitEnd) + "},\n";
+                std::to_string(task.storeBegin) + "," + std::to_string(task.storeEnd) + ",";
+        if (masked) {
+          // Bit 63 means the immediately preceding local position. More
+          // distant predecessors than the scan window always precede head.
+          uint64_t mask = 0;
+          for (int predecessor : task.localWaits) {
+            const size_t distance = position - predecessor;
+            if (distance <= static_cast<size_t>(lookaheadWindow_))
+              mask |= uint64_t{1} << (64 - distance);
+          }
+          text += std::to_string(mask) + "ULL";
+        } else {
+          text += std::to_string(task.localWaitBegin) + "," + std::to_string(task.localWaitEnd);
+        }
+        text += "},\n";
       }
     }
     text += "};\n";
@@ -811,6 +945,9 @@ void CppEmitterMt::emitDefinitions() {
       "}\n";
 
   runtime += "void " + className + "::mtStart() {\n";
+  if (masked && stateCredits_) {
+    runtime += "#ifdef GSIM_MT_SPECIALIZE\n  if (!mtExtension) mtInstallExtension();\n#endif\n";
+  }
   runtime +=
       "  mtStop.store(false, std::memory_order_relaxed);\n"
       "  mtReadyWorkers.store(0, std::memory_order_relaxed);\n";
@@ -833,6 +970,7 @@ void CppEmitterMt::emitDefinitions() {
       "  mtThreads.clear();\n"
       "}\n";
   runtime += className + "::~" + className + "() {\n  mtStopWorkers();\n";
+  if (masked && stateCredits_) runtime += "#ifdef GSIM_MT_SPECIALIZE\n  delete mtExtension;\n#endif\n";
   if (lookaheadStats_ && lookaheadWindow_ > 0) {
     runtime +=
         "  for (int worker = 0; worker < kMtWorkerCount; ++worker) {\n"
@@ -847,8 +985,27 @@ void CppEmitterMt::emitDefinitions() {
   runtime += "  if (mtBubbleProfile) mtBpReport();\n";
   runtime += "}\n";
   runtime += "void " + className + "::mtWorkerLoop(int worker) {\n";
+  runtime += "  mtPinWorker(worker);\n";
+  // During the join the next D bank may still be under construction. Hint
+  // addresses only; do not inspect a value or infer that a producer is done.
+  const bool prefetch = masked && !packedRegisterNames_.empty();
+  if (prefetch) {
+    runtime +=
+        "  const char* bank = nullptr;\n"
+        "  size_t bankSize = 0;\n"
+        "  switch (worker) {\n";
+    for (const StateUpdate& update : stateTasks_) {
+      if (update.owner == 0 || update.registers.empty()) continue;
+      const std::string id = std::to_string(update.owner);
+      const std::string dst = "mtRegisterDstW" + id;
+      runtime += "    case " + id + ": bank = reinterpret_cast<const char*>(&" + dst +
+                 "); bankSize = sizeof(" + dst + "); break;\n";
+    }
+    runtime +=
+        "  }\n"
+        "  size_t nextLine = bankSize;\n";
+  }
   runtime +=
-      "  mtPinWorker(worker);\n"
       "  if (mtBubbleProfile) mtBubble[worker].lastTsc = mtBubbleStartTsc[worker] = mtBpRdtsc();\n"
       "  uint64_t seen = mtGeneration.load(std::memory_order_acquire);\n"
       "  mtReadyWorkers.fetch_add(1, std::memory_order_release);\n"
@@ -861,7 +1018,15 @@ void CppEmitterMt::emitDefinitions() {
       "        MTBP_TICK(worker, mtBpSpinGenIdle);\n"
       "        if (mtBubbleProfile) mtBubbleEndTsc[worker] = mtBubble[worker].lastTsc;\n"
       "        return;\n"
-      "      }\n"
+      "      }\n";
+  if (prefetch) {
+    runtime +=
+        "      if (generation == seen && nextLine < bankSize) {\n"
+        "        for (unsigned i = 0; i < 8 && nextLine < bankSize; ++i, nextLine += 64)\n"
+        "          __builtin_prefetch(bank + nextLine, 0, 3);\n"
+        "      }\n";
+  }
+  runtime +=
       "      __asm__ __volatile__(\"pause\" ::: \"memory\");\n"
       "    } while (generation == seen);\n"
       "    MTBP_TICK(worker, mtBpSpinGenIdle);\n"
@@ -874,33 +1039,41 @@ void CppEmitterMt::emitDefinitions() {
       "    mtDeferredEventsByWorker[worker] = mtTakeDeferredEvents();\n"
       "    mtDoneFlags[worker - 1].parity.store(static_cast<uint8_t>(generation & 1),\n"
       "                                         std::memory_order_release);\n"
-      "    seen = generation;\n"
+      "    seen = generation;\n";
+  if (prefetch) runtime += "    nextLine = 0;\n";
+  runtime +=
       "  }\n"
       "}\n";
 
   if (lookaheadWindow_ > 0) {
-    size_t maxWorkerTasks = 1;
-    for (const std::vector<int>& chain : workerTasks_) {
-      maxWorkerTasks = std::max(maxWorkerTasks, chain.size());
-    }
-    const size_t doneWordCount = (maxWorkerTasks + 63) / 64;
     runtime += "void " + className +
                "::mtRunLookaheadTail(const MtDispatch* entries, uint32_t count, "
                "uint32_t head, uint8_t parity, int worker) {\n";
     if (lookaheadStats_) runtime += "  ++mtLookaheadStats[worker].calls;\n";
+    if (masked) {
+      // Bit k records completion of head+1+k; head itself is never done.
+      runtime += "  uint64_t done = 0;\n";
+    } else {
+      size_t maxWorkerTasks = 1;
+      for (const auto& chain : workerTasks_) maxWorkerTasks = std::max(maxWorkerTasks, chain.size());
+      runtime += "  uint64_t doneBits[" + std::to_string((maxWorkerTasks + 63) / 64) + "]{};\n";
+    }
     runtime +=
-        "  uint64_t doneBits[" + std::to_string(doneWordCount) + "]{};\n"
-        "  auto remoteReady = [&](const MtDispatch& candidate) {\n"
+        "  auto firstMissing = [&](const MtDispatch& candidate) {\n"
         "    for (uint32_t i = candidate.waitBegin; i < candidate.waitEnd; ++i)\n"
-        "      if (mtReadyTokens[mtWaitSlots[i]].value.load(std::memory_order_acquire) != parity) return false;\n"
-        "    return true;\n"
-        "  };\n"
-        "  auto candidateReady = [&](const MtDispatch& candidate, uint32_t currentHead) {\n"
-        "    for (uint32_t i = candidate.localWaitBegin; i < candidate.localWaitEnd; ++i)\n"
-        "      { const uint32_t predecessor = mtLocalWaitSlots[i];\n"
-        "        if (predecessor >= currentHead && (doneBits[predecessor >> 6] & (uint64_t{1} << (predecessor & 63))) == 0) return false; }\n"
-        "    return remoteReady(candidate);\n"
-        "  };\n"
+        "      if (mtReadyTokens[mtWaitSlots[i]].value.load(std::memory_order_acquire) != parity) return i;\n"
+        "    return candidate.waitEnd;\n"
+        "  };\n";
+    if (!masked) {
+      runtime +=
+          "  auto candidateReady = [&](const MtDispatch& candidate, uint32_t currentHead) {\n"
+          "    for (uint32_t i = candidate.localWaitBegin; i < candidate.localWaitEnd; ++i)\n"
+          "      { const uint32_t predecessor = mtLocalWaitSlots[i];\n"
+          "        if (predecessor >= currentHead && (doneBits[predecessor >> 6] & (uint64_t{1} << (predecessor & 63))) == 0) return false; }\n"
+          "    return firstMissing(candidate) == candidate.waitEnd;\n"
+          "  };\n";
+    }
+    runtime +=
         "  auto runTask = [&](const MtDispatch& entry) {\n"
         "    MTBP_TICK(worker, mtBpLookahead);\n"
         "    (this->*entry.fn)();\n"
@@ -908,29 +1081,59 @@ void CppEmitterMt::emitDefinitions() {
         "    for (uint32_t i = entry.storeBegin; i < entry.storeEnd; ++i)\n"
         "      mtReadyTokens[mtStoreSlots[i]].value.store(parity, std::memory_order_release);\n"
         "  };\n"
-        "  while (head < count) {\n"
-        "    while (head < count && (doneBits[head >> 6] & (uint64_t{1} << (head & 63))) != 0) {\n"
-        "      doneBits[head >> 6] &= ~(uint64_t{1} << (head & 63));\n"
-        "      ++head;\n"
-        "    }\n"
-        "    if (head >= count) break;\n"
+        "  while (head < count) {\n";
+    if (!masked) {
+      runtime +=
+          "    while (head < count && (doneBits[head >> 6] & (uint64_t{1} << (head & 63))) != 0) ++head;\n"
+          "    if (head >= count) break;\n";
+    }
+    runtime +=
         "    const MtDispatch& headEntry = entries[head];\n"
-        "    if (remoteReady(headEntry)) {\n"
-        "      runTask(headEntry);\n"
+        "    const uint32_t blocked = firstMissing(headEntry);\n"
+        "    if (blocked == headEntry.waitEnd) {\n"
+        "      runTask(headEntry);\n";
+    if (masked) {
+      runtime +=
+          "      while (done & 1) { ++head; done >>= 1; }\n"
+          "      done >>= 1;\n";
+    }
+    runtime +=
         "      ++head;\n"
         "      continue;\n"
         "    }\n"
-        "    bool progressed = false;\n"
-        "    uint32_t scanEnd = head + 1u + " + std::to_string(lookaheadWindow_) + ";\n"
-        "    if (scanEnd > count) scanEnd = count;\n"
-        "    for (uint32_t position = head + 1; position < scanEnd; ++position) {\n";
+        "    bool progressed = false;\n";
+    if (masked) {
+      // Each set bit is an unissued opportunity, nearest first. Shifting an
+      // all-ones word right works even for a full 64-position window.
+      runtime +=
+          "    constexpr uint64_t window = ~uint64_t{0} >> " + std::to_string(64 - lookaheadWindow_) + ";\n"
+          "    for (uint64_t pending = window & ~done; pending; pending &= pending - 1) {\n"
+          "      const uint32_t delta = 1 + __builtin_ctzll(pending);\n"
+          "      if (delta >= count - head) break;\n";
+    } else {
+      runtime +=
+          "    uint32_t scanEnd = head + 1u + " + std::to_string(lookaheadWindow_) + ";\n"
+          "    if (scanEnd > count) scanEnd = count;\n"
+          "    for (uint32_t position = head + 1; position < scanEnd; ++position) {\n"
+          "      if ((doneBits[position >> 6] & (uint64_t{1} << (position & 63))) != 0) continue;\n";
+    }
     if (lookaheadStats_) runtime += "      ++mtLookaheadStats[worker].scanned;\n";
-    runtime +=
-        "      if ((doneBits[position >> 6] & (uint64_t{1} << (position & 63))) != 0) continue;\n"
-        "      const MtDispatch& candidate = entries[position];\n"
-        "      if (!candidateReady(candidate, head)) continue;\n"
-        "      runTask(candidate);\n"
-        "      doneBits[position >> 6] |= uint64_t{1} << (position & 63);\n";
+    if (masked) {
+      // Align the blocked head and unfinished predecessors with the local mask.
+      runtime +=
+          "      const MtDispatch& candidate = entries[head + delta];\n"
+          "      const uint64_t missing = ~(done << 1) << (64 - delta);\n"
+          "      if (candidate.localMask & missing) continue;\n"
+          "      if (firstMissing(candidate) != candidate.waitEnd) continue;\n"
+          "      runTask(candidate);\n"
+          "      done |= pending & -pending;\n";
+    } else {
+      runtime +=
+          "      const MtDispatch& candidate = entries[position];\n"
+          "      if (!candidateReady(candidate, head)) continue;\n"
+          "      runTask(candidate);\n"
+          "      doneBits[position >> 6] |= uint64_t{1} << (position & 63);\n";
+    }
     if (lookaheadStats_) runtime += "      ++mtLookaheadStats[worker].found;\n";
     runtime +=
         "      progressed = true;\n"
@@ -938,12 +1141,31 @@ void CppEmitterMt::emitDefinitions() {
         "    }\n"
         "    if (progressed) continue;\n";
     if (lookaheadStats_) runtime += "    ++mtLookaheadStats[worker].fullMiss;\n";
+    if (masked) {
+      // A token is stable until the final join. Poll only the first blocker
+      // and revisit the head before rescanning. A relaxed poll never grants
+      // permission to run: firstMissing performs the acquire on every issue.
+      runtime +=
+          "    {\n"
+          "      const uint32_t mtBpSlot = mtWaitSlots[blocked];\n";
+    } else {
+      runtime +=
+          "    for (uint32_t i = blocked; i < headEntry.waitEnd; ++i) {\n"
+          "      const uint32_t mtBpSlot = mtWaitSlots[i];\n";
+    }
+    runtime += "      const unsigned long long mtBpT0 = mtBubbleProfile ? mtBpRdtsc() : 0;\n";
+    if (masked) {
+      runtime +=
+          "      for (unsigned spin = 0; spin < 8; ++spin) {\n"
+          "        __asm__ __volatile__(\"pause\" ::: \"memory\");\n"
+          "        if (mtReadyTokens[mtBpSlot].value.load(std::memory_order_relaxed) == parity) break;\n"
+          "      }\n";
+    } else {
+      runtime +=
+          "      while (mtReadyTokens[mtBpSlot].value.load(std::memory_order_acquire) != parity)\n"
+          "        __asm__ __volatile__(\"pause\" ::: \"memory\");\n";
+    }
     runtime +=
-        "    for (uint32_t i = headEntry.waitBegin; i < headEntry.waitEnd; ++i) {\n"
-        "      const uint32_t mtBpSlot = mtWaitSlots[i];\n"
-        "      const unsigned long long mtBpT0 = mtBubbleProfile ? mtBpRdtsc() : 0;\n"
-        "      while (mtReadyTokens[mtBpSlot].value.load(std::memory_order_acquire) != parity)\n"
-        "        __asm__ __volatile__(\"pause\" ::: \"memory\");\n"
         "      if (mtBubbleProfile) {\n"
         "        mtBubbleSpinBySlot[mtBpSlot].fetch_add(mtBpRdtsc() - mtBpT0, std::memory_order_relaxed);\n"
         "        mtBubbleSpinWorkerMask[mtBpSlot].fetch_or(worker < 64 ? 1ull << worker : 0, std::memory_order_relaxed);\n"
@@ -956,6 +1178,12 @@ void CppEmitterMt::emitDefinitions() {
   }
   runtime += "void " + className + "::mtRunWorker(int worker, uint8_t parity) {\n";
   runtime += "  MTBP_TICK(worker, mtBpProtocolOther);\n";
+  if (masked && stateCredits_) {
+    runtime +=
+        "#ifdef GSIM_MT_SPECIALIZE\n"
+        "  if (mtExtension && mtExtension->execute) { mtExtension->execute(this, worker); return; }\n"
+        "#endif\n";
+  }
   runtime += "  switch (worker) {\n";
   for (int worker = 0; worker < workerCount_; ++worker) {
     runtime += "    case " + std::to_string(worker) + ": mtUpdateStateW" +
@@ -963,7 +1191,13 @@ void CppEmitterMt::emitDefinitions() {
   }
   runtime += "    default: abort();\n  }\n";
   runtime += "  MTBP_TICK(worker, mtBpStateUpdate);\n";
-  runtime +=
+  if (stateCredits_) {
+    // Every worker publishes once per generation. The end-of-step join
+    // prevents parity reuse before every reader has completed.
+    if (workerCount_ > 1)
+      runtime += "  mtReadyTokens[worker].value.store(parity, std::memory_order_release);\n";
+  } else {
+    runtime +=
       "  if (worker == 0) {\n"
       "    for (int other = 1; other < kMtWorkerCount; ++other) {\n"
       "      while (mtStateDoneFlags[other - 1].parity.load(std::memory_order_acquire) != parity)\n"
@@ -977,6 +1211,7 @@ void CppEmitterMt::emitDefinitions() {
       "      __asm__ __volatile__(\"pause\" ::: \"memory\");\n"
       "    MTBP_TICK(worker, mtBpSpinStateBarrier);\n"
       "  }\n";
+  }
   if (lookaheadWindow_ <= 0) {
     // Strict fixed-order fast path. This is the baseline protocol and avoids
     // all per-task ready scanning when lookahead is disabled.
@@ -1040,6 +1275,12 @@ void CppEmitterMt::emitDefinitions() {
   }
 
   runtime += "void " + className + "::stepMt() {\n";
+  if (masked && stateCredits_) {
+    runtime +=
+        "#ifdef GSIM_MT_SPECIALIZE\n"
+        "  if (mtExtension && mtExtension->sample) mtExtension->sample(this);\n"
+        "#endif\n";
+  }
   runtime +=
       "  unsigned long long mtBpStepStart = 0;\n"
       "  if (mtBubbleProfile) {\n"
@@ -1052,6 +1293,7 @@ void CppEmitterMt::emitDefinitions() {
       "    }\n"
       "    mtBubble[0].lastTsc = mtBpStepStart;\n"
       "  }\n";
+  if (!initialResetOrder_.empty()) runtime += "  if (cycles == 0) mtSettleInitialResets();\n";
   for (Node* node : emissionNodes_) {
     if (node->isReset() && node->type == NODE_REG_SRC) {
       const std::string value =
@@ -1718,35 +1960,14 @@ void graph::cppEmitterMt() {
     emitBodyLock(1, "initPart%zu();\n", part);
   }
 
-  // header: node definition; src: node evaluation
   fprintf(header, "uint32_t _var_start;\n");
-
-  emitBodyLock(0, "// initialize registers with reset value 0 to overwrite the rand() results\n" );
-  emitBodyLock(1, "memset(&_var_start, 0, &_var_end - &_var_start);\n");
-
-  emitBodyLock(0, "#else\n" // RANDOMIZE_INIT
-               "  memset(&_var_start, 0, &_var_end - &_var_start);\n"
+  // The sentinels are uint32_t, but memset takes a byte count. Input and
+  // signal layout can change when the graph is partitioned differently.
+  emitBodyLock(0, "#else\n"
+               "  memset(&_var_start, 0, reinterpret_cast<uintptr_t>(&_var_end) - "
+               "reinterpret_cast<uintptr_t>(&_var_start));\n"
                "#endif\n");
   mtEmitter.emitStateInitialization();
-  // Reset synchronizer outputs start asserted, matching the serial model's
-  // first reset cycle. MT lookahead may read them before their owner executes.
-  const std::string resetSuffix = "__DOT__o_reset";
-  const std::string rawResetSuffix = "__DOT__o_raw_reset";
-  for (Node* node : mtEmitter.emissionNodes()) {
-    const bool resetOutput =
-        (node->name.size() >= resetSuffix.size() &&
-         node->name.compare(node->name.size() - resetSuffix.size(), resetSuffix.size(),
-                            resetSuffix) == 0) ||
-        (node->name.size() >= rawResetSuffix.size() &&
-         node->name.compare(node->name.size() - rawResetSuffix.size(), rawResetSuffix.size(),
-                            rawResetSuffix) == 0);
-    if (!resetOutput) continue;
-    const std::string emittedName = mtEmitter.isPackedRegister(node)
-                                        ? mtEmitter.packedRegisterName(node)
-                                        : node->name;
-    emitBodyLock(1, "%s = 0x1;\n", emittedName.c_str());
-  }
-
   fprintf(header, "S%s();\n", name.c_str());
   fprintf(header, "void init();\n");
 

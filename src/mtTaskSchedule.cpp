@@ -3,6 +3,7 @@
 #include "common.h"
 #include "mtCostModel.h"
 #include "mtReplicationSchedule.h"
+#include "mtStateCredits.h"
 
 #include <algorithm>
 #include <climits>
@@ -613,8 +614,9 @@ void buildStateUpdates(graph& graph, const MtTaskPlan& tasks,
            "register %s must belong to exactly one state MTask", reg->name.c_str());
   }
   fprintf(stderr, "[cppEmitter-mt] state-mtasks=%zu state-members=%zu registers=%zu "
-                  "compute-state-registers=0 barrier=all-workers\n",
-          workers.stateTasks_.size(), workers.stateTaskByNode_.size(), registers.size());
+                  "compute-state-registers=0 barrier=%s\n",
+          workers.stateTasks_.size(), workers.stateTaskByNode_.size(), registers.size(),
+          workers.stateCredits_ ? "state-credits" : "all-workers");
 
   const auto registerLimits =
       std::minmax_element(copiedRegisterLoad.begin(), copiedRegisterLoad.end());
@@ -724,6 +726,12 @@ double expectedRemoteGroups(size_t neighbors, int workerCount) {
       (1.0 - std::pow(1.0 - 1.0 / workerCount, static_cast<double>(neighbors)));
 }
 
+double expectedPublications(size_t successors, int workerCount) {
+  if (globalConfig.MtScheduler != "ready") return expectedRemoteGroups(successors, workerCount);
+  // One publication unless every successor is on the producer's worker.
+  return 1.0 - std::pow(1.0 / workerCount, static_cast<double>(successors));
+}
+
 long long candidateTaskCost(const MtTaskPlan& tasks, int taskId, int worker,
                             const std::vector<int>& owners, int workerCount) {
   const MtTask& task = tasks.tasks_[static_cast<size_t>(taskId)];
@@ -735,10 +743,9 @@ long long candidateTaskCost(const MtTaskPlan& tasks, int taskId, int worker,
   const long long checkCost =
       static_cast<long long>(remoteWorkers.size()) * mtcost::remoteCheck;
   // Successor owners are not known yet in predecessor-first HEFT/list order.
-  // Charge their expected distinct remote owner groups so producer-side token
-  // publication consumes worker time instead of disappearing from the model.
+  // Charge expected producer-side publication work.
   const long long publishCost = static_cast<long long>(std::ceil(
-      expectedRemoteGroups(task.successors.size(), workerCount) *
+      expectedPublications(task.successors.size(), workerCount) *
       mtcost::remotePublish));
   return std::max(1, task.cost) + checkCost + publishCost;
 }
@@ -746,7 +753,7 @@ long long candidateTaskCost(const MtTaskPlan& tasks, int taskId, int worker,
 long long rankTaskCost(const MtTask& task, int workerCount) {
   if (workerCount <= 1) return std::max(1, task.cost);
   const double incoming = expectedRemoteGroups(task.predecessors.size(), workerCount);
-  const double outgoing = expectedRemoteGroups(task.successors.size(), workerCount);
+  const double outgoing = expectedPublications(task.successors.size(), workerCount);
   return std::max(1, task.cost) +
       static_cast<long long>(std::ceil(incoming * mtcost::remoteCheck)) +
       static_cast<long long>(std::ceil(outgoing * mtcost::remotePublish));
@@ -1043,6 +1050,22 @@ void MtWorkerBuilder::build(graph& graph, MtTaskPlan& tasks, MtWorkerPlan& worke
                             int workerCount, int resetChunk) {
   const int groupCount = tasks.partitionGroupCount_;
   compactEmptyTasks(tasks);
+  const bool ready = globalConfig.MtScheduler == "ready";
+  if (ready) {
+    // Black boxes can share host state outside the RTL signal graph.
+    // Preserve their forward order without assuming any particular ABI.
+    int prior = -1;
+    for (size_t i = 0; i < tasks.tasks_.size(); ++i) {
+      MtTask& task = tasks.tasks_[i];
+      if (task.kind != MtTaskKind::ExtModule) continue;
+      if (prior >= 0 && std::find(task.predecessors.begin(), task.predecessors.end(),
+                                  prior) == task.predecessors.end()) {
+        task.predecessors.push_back(prior);
+        tasks.tasks_[prior].successors.push_back(static_cast<int>(i));
+      }
+      prior = static_cast<int>(i);
+    }
+  }
   for (MtTask& task : tasks.tasks_) task.cost = mtLoweredTaskCost(task);
   EdgeCommunicationNodes communicationNodes = buildEdgeCommunicationNodes(tasks);
   size_t communicationEdges = 0;
@@ -1135,6 +1158,21 @@ void MtWorkerBuilder::build(graph& graph, MtTaskPlan& tasks, MtWorkerPlan& worke
                           task.localWaits.end());
   }
 
+  if (ready && globalConfig.MtLookaheadWindow > 0) {
+    // Diagnostics flush in worker order. Lookahead must not change their
+    // relative order within the worker's deferred-event queue.
+    for (const auto& chain : workers.workerTasks_) {
+      int previous = -1;
+      for (int id : chain) {
+        MtTask& task = tasks.tasks_[id];
+        if (std::none_of(task.members.begin(), task.members.end(),
+                         [](Node* node) { return node->type == NODE_SPECIAL; })) continue;
+        if (previous >= 0) task.localWaits.push_back(previous);
+        previous = workerPosition[id];
+      }
+    }
+  }
+  workers.stateCredits_ = ready && workerCount <= 64;
   buildStateUpdates(graph, tasks, workers, workerCount, resetChunk);
 
   // Async reset is checked after the speculative task pass. Its body is kept
@@ -1244,24 +1282,47 @@ void MtWorkerBuilder::build(graph& graph, MtTaskPlan& tasks, MtWorkerPlan& worke
     groups.swap(compressed);
   }
 
-  std::map<std::pair<int, int>, std::vector<int>> groupsByOwnerPair;
-  for (size_t groupId = 0; groupId < groups.size(); ++groupId) {
-    const TokenGroup& group = groups[groupId];
-    groupsByOwnerPair[{group.producerOwner, group.consumerOwner}].push_back(
-        static_cast<int>(groupId));
-  }
-
   int nextSlot = 0;
-  for (const auto& bank : groupsByOwnerPair) {
-    nextSlot = (nextSlot + 63) & ~63;
-    for (int groupId : bank.second) groups[static_cast<size_t>(groupId)].slot = nextSlot++;
-    nextSlot = (nextSlot + 63) & ~63;
+  if (ready) {
+    size_t stateWaits = 0;
+    if (workers.stateCredits_ && workerCount > 1) {
+      nextSlot = workerCount;
+      const auto credits = mtStateCredits(tasks, workers);
+      for (size_t i = 0; i < tasks.tasks_.size(); ++i) {
+        for (uint64_t mask = credits[i]; mask; mask &= mask - 1) {
+          tasks.tasks_[i].waits.push_back(__builtin_ctzll(mask));
+          ++stateWaits;
+        }
+      }
+    }
+    // All consumers of the same publisher observe the same release. Its
+    // localWaits already cover the union of the sources it represents.
+    const int firstPublisher = nextSlot;
+    for (const TokenGroup& group : groups) {
+      MtTask& publisher = tasks.tasks_[group.publisher];
+      if (publisher.stores.empty()) publisher.stores.push_back(nextSlot++);
+      tasks.tasks_[group.consumer].waits.push_back(publisher.stores.front());
+    }
+    fprintf(stderr, "[cppEmitter-mt] ready state-waits=%zu publishers=%d remote-waits=%zu\n",
+            stateWaits, nextSlot - firstPublisher, groups.size());
+  } else {
+    std::map<std::pair<int, int>, std::vector<int>> groupsByOwnerPair;
+    for (size_t groupId = 0; groupId < groups.size(); ++groupId) {
+      const TokenGroup& group = groups[groupId];
+      groupsByOwnerPair[{group.producerOwner, group.consumerOwner}].push_back(
+          static_cast<int>(groupId));
+    }
+    for (const auto& bank : groupsByOwnerPair) {
+      nextSlot = (nextSlot + 63) & ~63;
+      for (int groupId : bank.second) groups[static_cast<size_t>(groupId)].slot = nextSlot++;
+      nextSlot = (nextSlot + 63) & ~63;
+    }
+    for (const TokenGroup& group : groups) {
+      tasks.tasks_[static_cast<size_t>(group.consumer)].waits.push_back(group.slot);
+      tasks.tasks_[static_cast<size_t>(group.publisher)].stores.push_back(group.slot);
+    }
   }
   workers.readySlotCount_ = std::max(1, nextSlot);
-  for (const TokenGroup& group : groups) {
-    tasks.tasks_[static_cast<size_t>(group.consumer)].waits.push_back(group.slot);
-    tasks.tasks_[static_cast<size_t>(group.publisher)].stores.push_back(group.slot);
-  }
 
   for (MtTask& task : tasks.tasks_) {
     std::sort(task.localWaits.begin(), task.localWaits.end());
@@ -1273,10 +1334,12 @@ void MtWorkerBuilder::build(graph& graph, MtTaskPlan& tasks, MtWorkerPlan& worke
     task.storeBegin = workers.storeSlots_.size();
     workers.storeSlots_.insert(workers.storeSlots_.end(), task.stores.begin(), task.stores.end());
     task.storeEnd = workers.storeSlots_.size();
-    task.localWaitBegin = workers.localWaitSlots_.size();
-    workers.localWaitSlots_.insert(workers.localWaitSlots_.end(), task.localWaits.begin(),
-                                   task.localWaits.end());
-    task.localWaitEnd = workers.localWaitSlots_.size();
+    if (!ready || globalConfig.MtLookaheadWindow > 64) {
+      task.localWaitBegin = workers.localWaitSlots_.size();
+      workers.localWaitSlots_.insert(workers.localWaitSlots_.end(), task.localWaits.begin(),
+                                     task.localWaits.end());
+      task.localWaitEnd = workers.localWaitSlots_.size();
+    }
   }
 
   size_t edgeCount = 0;

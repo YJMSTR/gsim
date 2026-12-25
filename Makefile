@@ -208,6 +208,32 @@ build-gsim: $(GSIM_BIN)
 
 .PHONY: build-gsim
 
+# Optional post-processing of generated model bitcode. Keep LLVM out of
+# build-gsim: the normal C++ generator and executor do not need its headers.
+LLVM_CONFIG ?= llvm-config-23
+MT_PREDICATES = $(GSIM_BUILD_DIR)/mt-predicates
+
+$(MT_PREDICATES): tools/mt-predicates.cpp
+	@mkdir -p $(@D)
+	$(CXX) $$($(LLVM_CONFIG) --cxxflags) -O2 $< -o $@ \
+	  $$($(LLVM_CONFIG) --ldflags --libs core bitreader bitwriter --system-libs)
+
+.PHONY: build-mt-predicates
+build-mt-predicates: $(MT_PREDICATES)
+
+MT_TOOLS = $(addprefix $(GSIM_BUILD_DIR)/mt/,reduce values slices transfer)
+$(MT_TOOLS): $(GSIM_BUILD_DIR)/mt/%: tools/mt/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $$($(LLVM_CONFIG) --cxxflags) -O2 $< -o $@ \
+	  $$($(LLVM_CONFIG) --ldflags --libs core bitreader bitwriter passes --system-libs)
+
+$(GSIM_BUILD_DIR)/mt/placement: tools/mt/placement.cpp
+	@mkdir -p $(@D)
+	$(CXX) -std=c++17 -O3 $< -o $@
+
+.PHONY: build-mt-tools
+build-mt-tools: build-mt-predicates $(MT_TOOLS) $(GSIM_BUILD_DIR)/mt/placement
+
 ##############################################
 ### Running GSIM to generate cpp model
 ##############################################

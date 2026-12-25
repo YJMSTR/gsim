@@ -1,139 +1,189 @@
-# gsim-mt Champion Delivery: cptopdown + dirty-chunk
+# GSIM-MT: guarded ready scheduling
 
-This branch contains the currently verified champion implementation: **cptopdown + dirty-chunk**.
+GSIM compiles FIRRTL to a C++ simulator. The `ready` scheduler can issue a
+later task while the queue head waits for another worker. Optional offline
+specialization builds a second executable for the same model and host. It
+uses observations to choose optimizations, **not** to decide whether a result
+is correct. The original task remains available when an assumption fails.
+Neither path batches `step()` calls or changes reference-check frequency.
 
-Measured results (independent rebuild, 45/45 rc=0):
+## Build and run a comparison
 
-- coremark 50k: **4.43 s**
-- linux 300k: **27.46 s**
-- linux 1M: **91.51 s**
-- fulltrap: **27.05 s**
-- vs. official Verilator 5.052-32t: **3.99× coremark**, **3.61–3.68× linux**
-
-## What changed
-
-### 1. cptopdown
-
-`topdown_iq_info_dpic` was rewritten from an O(N²) scalar loop into a rank-space bitset plus valid-entry filtering and popcount. This removes the measured critical-path task t1129 from the busiest worker.
-
-The change lives in **YJMSTR/difftest**, branch **`opt/topdown-iq-bitset`**, commit `c71a7bc0a`.
-
-### 2. dirty-chunk register commit
-
-With `GSIM_MT_CONE_ACTIVITY=1`, the whole-block state commit `memcpy(Src,Dst)` is replaced by a **64-byte chunk comparison and copy of only the chunks that changed**. Most scalar values do not change between cycles, so most chunks no longer need to be written back, substantially reducing state-update cost.
-
-The gsim-side change is commit `41c7fe8`.
-
-## Dependencies
-
-- Linux x86_64 (validated on AMD EPYC)
-- A C++17 compiler; **clang++ is recommended**
-- GNU make and Python 3
-- **YJMSTR/difftest, branch `opt/topdown-iq-bitset`** (required for the cptopdown optimization)
-- Frozen kunminghu-v3 FIRRTL (`SimTop.fir`; this document uses `/home/zhangyangjie/test/rtl-kunminghu-v3-frozen/SimTop.fir` as an example)
-- NEMU: `riscv64-nemu-interpreter-so`
-- Workloads: `coremark-2-iteration.bin` and `linux.bin`
-
-## Quick start
-
-### 1. Build the generator
+On Linux x86-64, install GNU Make, GNU binutils, Flex, Bison, GMP development
+headers, Python 3.10 or newer and Clang. The generator needs Clang 19 or
+newer. The optional bitcode tools require matching Clang and LLVM 23
+development files, including `llvm-config-23`. Run from the repository root:
 
 ```bash
-make build-gsim -j
+make -j4 build-gsim CXX=clang++
+make -j4 build-mt-tools CXX=clang++-23 LLVM_CONFIG=llvm-config-23
+work=$(mktemp -d)
+python3 tools/mt/benchmark.py --example "$work/example" --workers 4
 ```
 
-### 2. Generate the model (champion recipe)
+This uses only the included `test/mt-memory-commit.fir` and its host. Each
+process executes 10,000 steps. The expected checksum is `65481b27f51b3e1a`.
+The command compares three builds: `heft` with dirty-chunk commit, `native`
+with the ready scheduler, and `optimized` with specialization and placement.
+It checks stdout, then reports A/A variation, alternating process times,
+median paired speedups and rates in kHz. `build_seconds` covers calibration
+and building the ready pair, not the separate HEFT build.
+A ratio below one is a slowdown. This small example exercises the build and
+memory-commit paths; process startup and synchronization can dominate it.
+It is not a processor benchmark. No submodule, network connection, previously
+generated model or external reference machine is needed for the example.
+
+The executables and fitted plan remain in `"$work/example/pair"`.
+Repeat the measurement without recompiling:
 
 ```bash
-export CELL=$PWD/out/champion
-mkdir -p $CELL/gsim-compile/model
-
-GSIM_THREADS=32 GSIM_MT_CONE_ACTIVITY=1 \
-  build/gsim/gsim \
-  --mt-mode=on \
-  --mt-target-tasks=2400 \
-  --mt-scheduler=heft \
-  --mt-lookahead-window=64 \
-  --cpp-max-size-KB=4096 \
-  --sep-mod=__DOT__ --sep-aggr=__DOT__ \
-  --dir $CELL/gsim-compile/model \
-  /home/zhangyangjie/test/rtl-kunminghu-v3-frozen/SimTop.fir
+python3 tools/mt/benchmark.py --pair "$work/example/pair" --cycles 10000 --repeats 4
 ```
 
-For a dirty-chunk-off control, omit `GSIM_MT_CONE_ACTIVITY=1` and keep all other arguments unchanged. The knob-off output must remain byte-identical to the baseline.
-
-### 3. Build the emulator
-
-Run this in your XiangShan/difftest directory:
+For a larger arithmetic workload, use the included programmable FIR filter
+bank. It accepts one sample per cycle across 16 channels, computes 96 taps
+per channel, changes coefficients halfway through and resets again at step
+75,000. The example compares a rolling checksum at **every** step before
+timing 100,000-step processes without tracing. It samples 512 steps after
+the first 2,048. The second coefficient set is unseen during calibration.
 
 ```bash
-make gsim-build-emu -j48 \
-  BUILD_DIR=$CELL \
-  RTL_DIR=/home/zhangyangjie/test/rtl-kunminghu-v3-frozen \
-  NOOP_HOME=/home/zhangyangjie/test/XiangShan \
-  EMU_THREADS=32 \
-  EMU_OPTIMIZE='-O3 -march=znver4 -DCPU_XIANGSHAN -DGSIM_MT_DENSE_OWNER_READY_FLAGS_COMPILE=1' \
-  WITH_CHISELDB=0 WITH_CONSTANTIN=0 OBJCACHE=
+python3 tools/mt/benchmark.py --filter "$work/filter" --workers 4
+python3 tools/mt/benchmark.py --pair "$work/filter/pair" --cycles 100000
 ```
 
-Adjust `NOOP_HOME`, `BUILD_DIR`, and `RTL_DIR` if your XiangShan checkout is elsewhere.
-
-### 4. Run and verify
-
-Run these commands from the workload directory:
+The examples use the current generator's `heft` path by default. For a
+separate comparison against the original `deliver/cptopdown-dirty-chunk`
+generator, build that revision in a second checkout of this repository:
 
 ```bash
-export GSIM_THREADS=32
-export GSIM_MT_EXECUTOR=dense
-export GSIM_MT_CPU_AFFINITY=auto
-export NEMU_HOME=/path/to/nemu
-
-# coremark 50k
-$CELL/gsim-compile/emu -i coremark-2-iteration.bin \
-  --diff riscv64-nemu-interpreter-so -b 0 -e 0 -C 50000 -I 67944
-
-# linux steady-state window, 300k cycles
-$CELL/gsim-compile/emu -i linux.bin \
-  --diff riscv64-nemu-interpreter-so -b 0 -e 0 -C 300000
-
-# fulltrap (natural GOOD TRAP at ~304k cycles)
-$CELL/gsim-compile/emu -i coremark-2-iteration.bin \
-  --diff riscv64-nemu-interpreter-so -C 700000
+git worktree add --detach "$work/base" 378c66e08a8d1ff910ee0cb48af4db4382bfe9af
+make -C "$work/base" -j4 build-gsim CXX=clang++
+python3 tools/mt/benchmark.py --filter "$work/comparison" --workers 4 \
+  --baseline-gsim "$work/base/build/gsim/gsim"
 ```
 
-Example CPU pinning for 32 threads:
+This comparison uses the same FIRRTL, driver, width, task target, window and
+compiler flags. The generated graphs can differ. Use `optimized_over_native`
+to isolate the fitted pipeline from the scheduler change. The optional
+historical comparison requires a checkout containing the parent commit.
+
+## Use your own FIRRTL and host
+
+Start in a fresh output directory. The following commands are executable as
+written with the included driver. Replace the input and host together.
 
 ```bash
-taskset -c 48-79 $CELL/gsim-compile/emu ...
+export GSIM_THREADS=4 GSIM_MT_EXECUTOR=dense GSIM_MT_CONE_ACTIVITY=1
+work=$(mktemp -d)
+mkdir "$work/model"
+build/gsim/gsim --mt-mode=on --mt-scheduler=ready \
+  --mt-target-tasks=64 --mt-lookahead-window=16 \
+  --dir "$work/model" test/mt-memory-commit.fir
 ```
 
-**The generation thread count must match the runtime thread count.** If you change the worker count, regenerate the model. A useful task-count starting point is `75 × workers` (T16=1200, T32=2400, T48=3600, T64=4800).
+**Ready scheduling only.** This path does not require LLVM development files.
 
-## Validation results
+```bash
+clang++ -std=c++17 -O3 -pthread -Wno-parentheses-equality -I"$work/model" \
+  "$work/model"/*.cpp test/mt-memory-commit.cpp -o "$work/ready"
+"$work/ready"
+```
 
-Independent rebuild (no reused `.o` files and no hardlinks; 45/45 runs returned rc=0):
+**Profile and specialize.** Use the same host sources, extra objects and link
+flags after `--`. Pass additional model compiler options as `--cxxflag=-I...`.
+Use a new output directory for each build. Keep it private: fitted constants
+and intermediate files may contain model and input data.
 
-| Workload | cone2c (champion) | base2c (dirty-chunk off) | Official Verilator 5.052-32t |
-|---|---:|---:|---:|
-| coremark 50k | 4.43 s | 5.33 s | 17.677 s |
-| linux 300k | 27.46 s | 32.80 s | 99.294 s |
-| linux 1M | 91.51 s | 109.15 s | 336.952 s |
-| fulltrap | 27.05 s | 32.54 s | 108.98 s |
+```bash
+python3 tools/mt/build.py --model "$work/model" --out "$work/pair" \
+  --samples 128 --window 16 -j 4 -- test/mt-memory-commit.cpp
+"$work/pair/native"
+"$work/pair/optimized"
+```
 
-Correctness gates:
+- `GSIM_THREADS` includes the calling thread. Use the same width when
+  generating, calibrating and running. The optional pipeline uses up to 64
+  workers and windows 1 through 64. `--threads` controls FIRRTL parsing.
+- Training runs the host repeatedly, with a fresh process and a single model
+  per run. Use a deterministic host that destroys its model on exit and can
+  safely run repeatedly. For each `--train 'arguments for one run'` the host
+  must execute at least `--start` plus `--samples` steps. With no `--train`,
+  the host receives no arguments. No stimulus sequence is replayed at runtime.
+- The build measures original task times and runs two opposite-order pairs
+  with and without eligible local guards. It keeps the original body only
+  when it saves at least 20 ns and 20% in both orders on every supplied run.
+  `plan.json` records the resulting lanes, worker CPUs and calibration/build
+  time. Separate builds may pick different placements.
+- Use `--check` in a separate build directory for guard, cache-hit, transfer
+  and predicate diagnostics. Do not time this build. Compare the complete
+  per-step outputs, ordered callbacks and termination condition against the
+  native host on both calibration and unseen inputs before measuring.
+- `benchmark.py --pair` requires a fixed-length driver with nonempty,
+  deterministic stdout. Pass the actual number of steps as `--cycles` and
+  any driver arguments after `--`. Do not use a cycle limit as the step count
+  if the application can exit early. For a host with variable log messages,
+  use its own architectural checker and measure process wall time instead.
 
-- coremark: `67944/50000`
-- linux: `86469/30000`; long-window endpoints `1,687,494/300,000` and `5,552,703/1,000,000`
-- fulltrap: `GOOD TRAP pc=0x80001ca0`, `663758/304246`
+## Scheduling and correctness
 
-## Evidence and materials
+The default scheduler remains `heft`. `ready` shares one release among a
+producer's consumers and waits on the required state publishers. Up to 64
+workers, state dependencies use a bit mask; larger teams retain the full
+state barrier. A lookahead window of zero disables early issue. For windows
+1 to 64 a sliding bitmap tracks completed positions. If no later task is
+ready, the worker polls the missing publication for at most eight pauses,
+then retries the head. A relaxed poll never authorizes execution. An idle
+worker can prefetch register destination addresses without reading values.
 
-All build, generation, run, and validation instructions are contained in this README. No external design documents are required to reproduce the champion. The validation table above is the authoritative result for this branch.
+The optional pass substitutes stable whole-byte integer loads only after
+excluding overlapping stores. At runtime a worker must acquire its inputs
+and validate the exact assumptions against the model. Shared register checks
+run at publication; other checks run at the reader or follow a proven scalar
+producer. A fallback publishes the actual result, not a predicted value.
+Whole-task reuse checks the live read set **and** the existing destinations.
+Pure value caches compare complete keys. Wide integer slices restore their
+payloads; AVX-512-specific paths are selected at compile time. External calls
+and deferred diagnostics keep their ordering edges. The native controller
+still performs reset handling, joins, replay and event flushing.
 
-## Notes
+Placement uses the shared-L3 groups of the allowed CPUs. For timing, reserve
+one physical core per worker, exclude SMT siblings and keep the same CPU and
+memory placement throughout. On systems permitting affinity changes set
+`GSIM_MT_CPU_AFFINITY=auto` before calibration and execution. Build and run on
+the same CPU architecture (`-march=native`). Repeat independent alternating
+pairs and report regressions and A/A noise; don't add separate gains.
 
-- `GSIM_MT_CONE_ACTIVITY` is off by default; **enable it explicitly for the champion configuration**. Leave it off only for control runs.
-- Use the generator built from this branch. Do not mix models generated by other branches or generators.
-- Keep `--supernode-max-size` at its default (35) and `--cpp-max-size-KB` at 4096.
-- Topdown computation is part of the simulated design, not optional debug-only code. Do not remove it merely to speed up the simulator; it still affects simulation behavior.
-- The pre-fix t48/t64 scaling results are not the champion reference. This branch is the authoritative champion configuration.
+## Standalone predicate lowering
+
+`make build-mt-predicates CXX=clang++-23 LLVM_CONFIG=llvm-config-23` builds
+just the comparison tool. For one Clang 23 bitcode module:
+
+```bash
+build/gsim/mt-predicates input.bc -o output.bc
+```
+
+The pass lowers packed equality tests in generated tasks and specialized
+bodies. A required one is assigned to an OR operand only if the other cannot
+supply it. An ambiguous subtree retains its masked test. For diagnostics,
+`--check=observe` calls a user-supplied `extern "C" void observe(unsigned site,
+unsigned original, unsigned lowered)` at each selected site. Site IDs are
+module-local. Use a thread-safe observer that stops on the first mismatch.
+
+## Verification and measurement limits
+
+```bash
+python3 test/test_mt_state_tasks.py
+python3 test/test_mt_predicates.py
+python3 test/test_mt_specialization.py
+```
+
+The tests cover per-cycle traces, reset and pending writes, window boundaries,
+packed comparisons with overlapping producers, and inputs that change after
+sampling. The optional pipeline does not require changes to another repository.
+For a processor run, supply your own matching FIRRTL, model host, application,
+reference machine and build flags. Keep reference checking enabled every step.
+Record the input revisions, retired instructions, cycle count, exit reason,
+CPU placement, compiler flags and whether calibration is included. A result
+from a different host or an unpublished processor model is not a measurement
+of this checkout.
