@@ -32,6 +32,7 @@ void __real__ZN7SSimTop7mtStartEv(Model*);
 }
 #ifdef IND_AUDIT
 void trace_begin(Model*);
+void trace_part(Model*,unsigned);
 void trace_end(Model*);
 void trace_close();
 #endif
@@ -47,6 +48,9 @@ inline void require(bool ok){if(!ok) std::abort();}
 inline U now(){timespec t;clock_gettime(CLOCK_MONOTONIC,&t);return U(t.tv_sec)*1000000000+t.tv_nsec;}
 struct alignas(64) Ticket {std::atomic<U> gen{0};};
 Ticket published[Slots],finished[W];
+#ifdef IND_AUDIT
+Ticket observe,hashed[W];
+#endif
 // Any number of ordered predecessors may reject the same consumer. No clear
 // races: only the current epoch can be written before the next full join.
 std::atomic<U> reject[N]{};
@@ -180,6 +184,10 @@ void worker(Model* d,unsigned w){
         if(d->mtStop.load(std::memory_order_acquire))return;
         if(gen==last){_mm_pause();continue;}
         if(probe)execute<true>(d,w,gen);else execute<false>(d,w,gen);
+#ifdef IND_AUDIT
+        while(observe.gen.load(std::memory_order_acquire)!=gen)_mm_pause();
+        trace_part(d,w);hashed[w].gen.store(gen,std::memory_order_release);
+#endif
         last=gen;
     }
 }
@@ -196,9 +204,9 @@ void begin(Model* d){
 #endif
     beginStamp=now();
 }
-void forkAtRest(Model* d){
-    // The stock team performs reset and warmup. Join it before fork; reset only
-    // scheduler bookkeeping, never Q/D, memory, callbacks or reference state.
+void launch(Model* d){
+    // Only the stock model performs reset. Both arms replace the worker team
+    // at precisely the same boundary, never the DUT, memory or reference.
     d->mtStopWorkers();
     require(!sched_setaffinity(0,sizeof(allowed),&allowed));
     d->mtStop=false;d->mtReadyWorkers=0;d->mtGeneration=0;
@@ -207,6 +215,12 @@ void forkAtRest(Model* d){
     DIR *dir=opendir("/proc/self/task");require(dir);unsigned threads=0;
     while(auto *entry=readdir(dir))threads+=entry->d_name[0]!='.';
     closedir(dir);require(threads==1 && d->mtThreads.empty());
+    if(auto *arm=getenv("STV_FROM_RESET")){
+        if(!strcmp(arm,"flow"))mode=Native;
+        else if(!strcmp(arm,"phase"))mode=Phase;
+        else std::abort();
+        begin(d);return;
+    }
     int fd=std::stoi(getenv("STV_CONTROL"));FILE* in=fdopen(dup(fd),"r");require(in);
     fflush(nullptr);dprintf(fd,"ready %lu\n",d->cycles);
     char dest[4096],arm[32];unsigned n,k,sample;
@@ -246,12 +260,20 @@ extern "C" void __wrap__ZN7SSimTop4stepEv(Model* d){
         ++d->cycles;
     }
 #ifdef IND_AUDIT
-    if(mode!=Warm)trace_end(d);
+    if(mode!=Warm){
+        if(mode==Phase){
+            U gen=d->mtGeneration.load(std::memory_order_relaxed);
+            observe.gen.store(gen,std::memory_order_release);
+            trace_part(d,0);
+            for(unsigned w=1;w<W;++w)while(hashed[w].gen.load(std::memory_order_acquire)!=gen)_mm_pause();
+        }else for(unsigned w=0;w<W;++w)trace_part(d,w);
+        trace_end(d);
+    }
 #endif
 }
 void stv_enter(Model*& d){
     if(!span){first=std::stoull(getenv("STV_WARM"));span=std::stoull(getenv("STV_SPAN"));}
-    if(mode==Warm&&d->cycles==first)forkAtRest(d);
+    if(mode==Warm&&d->cycles==first)launch(d);
     if(mode!=Warm&&d->cycles==first+span)endStamp=now();
 }
 void stv_release(Model* d){
