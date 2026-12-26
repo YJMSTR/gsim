@@ -20,6 +20,8 @@
 #include <llvm/Support/ToolOutputFile.h>
 #include <llvm/Support/raw_ostream.h>
 
+#include "residual.h"
+
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
@@ -248,6 +250,7 @@ class Task {
         cover.push_back(range);
     }
 
+    residual::Projection projection;
     for (const auto& entry : inputs) {
       const Range& range = entry.first;
       LoadInst* load = entry.second;
@@ -263,8 +266,13 @@ class Task {
       unsigned numBytes = static_cast<unsigned>(byteCount);
       SmallVector<uint64_t, 8> data((numBytes + 7) / 8, 0);
       std::memcpy(data.data(), prediction.values + range.first, numBytes);
-      load->replaceAllUsesWith(
-          ConstantInt::get(function.getContext(), APInt(numBytes * 8, data)));
+      projection.candidate(load, ConstantInt::get(function.getContext(), APInt(numBytes * 8, data)));
+    }
+    projection.project(function);
+    for (auto [range, load] : inputs) {
+      auto* replacement = projection.replacement(load);
+      if (!replacement) continue;
+      load->replaceAllUsesWith(replacement);
       load->eraseFromParent();
       need.insert(range);
       ++replaced;
@@ -304,11 +312,12 @@ void writeSummary(Function& function, int id, const Prediction& prediction, raw_
 }
 
 // Emit the footprint census for one final residual in the exact line protocol:
-// id instructions indirect effect unsafe reads... | stores...
+// id instructions indirect effect unsafe deferred-asserts reads... | stores...
 bool writeAccessLine(Function& function, int id, raw_ostream& out) {
   const DataLayout& dataLayout = function.getDataLayout();
   unsigned indirect = 0;
   unsigned effect = 0;
+  unsigned deferred = 0;
   unsigned count = 0;
   unsigned unsafe = 0;
   std::set<std::pair<uint64_t, uint64_t>> loads;
@@ -359,6 +368,12 @@ bool writeAccessLine(Function& function, int id, raw_ostream& out) {
         capture(true, transfer->getSource(), bytes);
     } else if (auto* call = dyn_cast<CallBase>(&inst)) {
       Function* target = call->getCalledFunction();
+      // Only the generator's append-only diagnostic callback is observable
+      // through the per-worker event queue. Other calls cannot be cached.
+      if (target && target->getName() == "_Z13mtDeferAssertPKcz" && isa<CallInst>(inst)) {
+        ++deferred;
+        continue;
+      }
       if (!target || !target->isIntrinsic()) {
         ++effect;
         continue;
@@ -387,7 +402,7 @@ bool writeAccessLine(Function& function, int id, raw_ostream& out) {
     }
   }
 
-  out << id << ' ' << count << ' ' << indirect << ' ' << effect << ' ' << unsafe;
+  out << id << ' ' << count << ' ' << indirect << ' ' << effect << ' ' << unsafe << ' ' << deferred;
   for (const auto& entry : loads) out << ' ' << entry.first << ':' << entry.second;
   out << " |";
   for (const auto& entry : writes) out << ' ' << entry.first << ':' << entry.second;
@@ -519,6 +534,10 @@ int run(int argc, char** argv) {
     if (Error error = passBuilder.parsePassPipeline(pipeline, PassPipeline))
       return fail("cannot build pass pipeline: " + toString(std::move(error)));
     pipeline.run(module, moduleAnalyses);
+    for (auto [function, id] : kept) {
+      if (unsigned n = residual::sinkEnabledWrites(*function, stateSize))
+        mapStream << "L " << id << ' ' << n << '\n';
+    }
     if (verifyModule(module, &errs())) return fail("invalid reduced module");
 
     for (const auto& entry : kept) writeSummary(*entry.first, entry.second, prediction, mapStream);

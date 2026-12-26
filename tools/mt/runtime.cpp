@@ -40,6 +40,7 @@ struct Operation {
   unsigned first, end, task, signal;
 };
 struct Key { Word mask; unsigned base; };
+struct Feedback { Word mask; unsigned key; };
 struct Row { Word mask; unsigned base, first, end; };
 struct Subscriber { Word mask; unsigned task, reserved; };
 struct Spill { unsigned offset, task; Byte value; };
@@ -122,20 +123,38 @@ struct Execution : Model::MtExtension {
 #endif
   }
 
-  // Each subscriber acquires this state ticket or an intermediate task
-  // that already acquired it. A rejection never has to be cleared: every
-  // publisher that can reject this consumer precedes its issue in the DAG.
-  void commit(Model* model, const Byte* data, unsigned w, Word gen) {
-    (model->*update[w])();
-    for (unsigned i = qBegin[w]; i < qBegin[w + 1]; ++i) {
-      const Row& row = qRows[i];
-      Word diff = mt_expected[i].differences(data + row.base, row.mask);
+  // Compare only the producer's certified bytes, once per line. In the zero
+  // partition the expected operand is a constant, not a second memory stream.
+  template<bool Zero>
+  void notify(const Byte* data, unsigned first, unsigned end, Word gen) {
+    static constexpr Line zero{};
+    for (unsigned i = first; i < end; ++i) {
+      const Row& row = rows[i];
+      const Line& expected = Zero ? zero : mt_expected[i];
+      Word diff = expected.differences(data + row.base, row.mask);
+#ifdef GSIM_MT_CHECK
+      Word scalar = 0;
+      for (Word bits = row.mask; bits; bits &= bits - 1) {
+        unsigned bit = __builtin_ctzll(bits);
+        if (data[row.base + bit] != mt_expected[i].bytes[bit]) scalar |= bits & -bits;
+      }
+      if (scalar != diff) std::abort();
+#endif
       if (!diff) continue;
       for (unsigned j = row.first; j < row.end; ++j) {
         const Subscriber& sub = mt_targets[j];
         if (diff & sub.mask) rejected[sub.task].store(gen, std::memory_order_relaxed);
       }
     }
+  }
+
+  // Each subscriber acquires this state ticket or an intermediate task
+  // that already acquired it. A rejection never has to be cleared: every
+  // publisher that can reject this consumer precedes its issue in the DAG.
+  void commit(Model* model, const Byte* data, unsigned w, Word gen) {
+    (model->*update[w])();
+    notify<true>(data, qBegin[w], qSplit[w], gen);
+    notify<false>(data, qSplit[w], qBegin[w + 1], gen);
     published[w].value.store(gen, std::memory_order_release);
   }
 
@@ -144,6 +163,26 @@ struct Execution : Model::MtExtension {
       if (cache[i].differences(data + keys[i].base, keys[i].mask)) return false;
     }
     return true;
+  }
+
+  void fill(Model* model, const Byte* data, unsigned t, Body body) {
+    // A post-store key is a valid input witness only when every byte that
+    // was both read and written is unchanged across this actual evaluation.
+    valid[t] = false;
+    for (unsigned j = feedbackBegin[t]; j < feedbackBegin[t + 1]; ++j) {
+      auto [mask, key] = feedback[j];
+      cache[key].save(data + keys[key].base, mask);
+    }
+    const auto events = deferred[t] ? mtDeferredEvents.size() : 0;
+    body(model);
+    if (deferred[t] && mtDeferredEvents.size() != events) return;
+    for (unsigned j = feedbackBegin[t]; j < feedbackBegin[t + 1]; ++j) {
+      auto [mask, key] = feedback[j];
+      if (cache[key].differences(data + keys[key].base, mask)) return;
+    }
+    for (unsigned j = cacheBegin[t]; j < cacheBegin[t + 1]; ++j)
+      cache[j].save(data + keys[j].base, keys[j].mask);
+    valid[t] = true;
   }
 
   void dispatch(Model* model, const Byte* data, unsigned t, Word gen) {
@@ -160,6 +199,8 @@ struct Execution : Model::MtExtension {
       (model->*original[t])();
       // A dense fallback is not a constant-store certificate. Check the
       // actual values before publishing its dependent tasks.
+      if (cacheBegin[t] != cacheBegin[t + 1]) valid[t] = false;
+      notify<false>(data, spillRows[t], spillRows[t + 1], gen);
       for (unsigned j = spill[t]; j < spill[t + 1]; ++j) {
         const Spill& s = mt_spill[j];
         if (data[s.offset] != s.value) rejected[s.task].store(gen, std::memory_order_relaxed);
@@ -185,15 +226,12 @@ struct Execution : Model::MtExtension {
     } else if (valid[t] && matches(data, t)) {
 #ifdef GSIM_MT_CHECK
       ++checks[t].reused;
+      const auto events = mtDeferredEvents.size();
       (model->*original[t])();
-      if (!matches(data, t)) std::abort();
+      if (!matches(data, t) || mtDeferredEvents.size() != events) std::abort();
 #endif
     } else {
-      body(model);
-      for (unsigned j = cacheBegin[t]; j < cacheBegin[t + 1]; ++j) {
-        cache[j].save(data + keys[j].base, keys[j].mask);
-      }
-      valid[t] = true;
+      fill(model, data, t, body);
     }
   }
 

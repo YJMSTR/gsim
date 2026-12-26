@@ -31,10 +31,10 @@ def read_access(path):
     with path.open() as stream:
         for line in stream:
             left, right = line.split('|')
-            task, work, indirect, effect, unsafe, *reads = left.split()
+            task, work, indirect, effect, unsafe, deferred, *reads = left.split()
             if any(map(int, (indirect, effect, unsafe))):
                 continue
-            yield int(task), int(work), fields(reads), fields(right.split())
+            yield int(task), int(work), fields(reads), fields(right.split()), bool(int(deferred))
 
 
 def cache_lines(work, reads, writes, samples):
@@ -42,14 +42,20 @@ def cache_lines(work, reads, writes, samples):
     # persistent destination, not just values read by downstream tasks.
     read = {j for a, n in reads for j in range(a, a + n)}
     written = {j for a, n in writes for j in range(a, a + n)}
-    if read & written:
-        return []
-    mask = defaultdict(int)
+    def lines(offsets):
+        masks = defaultdict(int)
+        for j in offsets:
+            masks[j & ~63] |= 1 << (j & 63)
+        return masks
+
+    def price(masks):
+        return sum(3 if m.bit_count() == 64 else 5 if m.bit_count() > 8 else 4
+                   for m in masks.values())
+
+    mask = lines(read | written)
+    feedback = lines(read & written)
     heat = Counter()
-    for j in read | written:
-        mask[j & ~63] |= 1 << (j & 63)
-    expense = sum(3 if m.bit_count() == 64 else 5 if m.bit_count() > 8 else 4
-                  for m in mask.values())
+    expense = price(mask)
     if work < 3 * (16 + expense):
         return []
     rates = []
@@ -64,9 +70,26 @@ def cache_lines(work, reads, writes, samples):
             changed |= toggles
         rates.append(changed.bit_count() / count)
     rate = sum(rates) / len(rates)
-    if work * (1 - rate) < 3 * (16 + expense * (1 + rate)):
+    if work * (1 - rate) < 3 * (16 + expense * (1 + rate) + 2 * price(feedback) * rate):
         return []
-    return sorted(mask.items(), key=lambda row: (-heat[row[0]], row[0]))
+    return [(base, mask[base], feedback.get(base, 0))
+            for base in sorted(mask, key=lambda base: (-heat[base], base))]
+
+
+def group_spills(outgoing):
+    # Small fanouts cost less as scalar checks. For larger fanouts compare
+    # each byte once and retain a separate interest mask for each reader.
+    grouped = {}
+    for t, edges in enumerate(outgoing):
+        if len(edges) < 16:
+            continue
+        tiles = defaultdict(Counter)
+        for offset, reader, _ in edges:
+            tiles[offset & ~63][reader] |= 1 << (offset & 63)
+        if len(edges) >= 4 * len(tiles):
+            grouped[t] = tiles
+            edges.clear()
+    return grouped
 
 
 def scalar_layout(path, model, owners):
@@ -129,6 +152,7 @@ class Guards:
         self.writes = bytearray(self.end)
         self.saved = Counter()
         self.cache, self.wide = {}, {}
+        self.deferred = set()
 
     def collect(self, stem, raw):
         for line in stem.with_suffix('.map').read_text().splitlines():
@@ -154,17 +178,22 @@ class Guards:
         for row in stem.with_suffix('.cuts').read_text().splitlines():
             name, work, *_ = row.split()
             self.saved[int(name.split('_')[2])] += int(work)
-        for t, size, reads, writes in read_access(stem.with_suffix('.access')):
-            if t not in self.fast or not writes:
+        for t, size, reads, writes, deferred in read_access(stem.with_suffix('.access')):
+            if not deferred and (t not in self.fast or not writes):
                 continue
             if any(a < self.begin or a + n > self.end for a, n in reads + writes):
                 continue
-            if len(writes) == 1 and size >= 1024:
+            if not deferred and len(writes) == 1 and size >= 1024:
                 a, n = writes[0]
                 if 512 <= n <= 4096 and n % 8 == 0:
                     self.wide[t] = (raw, a, n)
             if lines := cache_lines(size - self.saved[t], reads, writes, self.samples):
                 self.cache[t] = lines
+                if deferred:
+                    # Placement and all ordering edges stay fixed. A callback
+                    # invalidates the fill, including when a previous hit exists.
+                    self.fast.add(t)
+                    self.deferred.add(t)
 
     def emit(self, sliced):
         root = self.root
@@ -202,24 +231,58 @@ class Guards:
                     emit_guard(asm, t, local, values)
             print('.section .note.GNU-stack,"",@progbits', file=asm)
         self.trials = direct.difference(sliced).difference(i for i, row in enumerate(outgoing) if row)
-        starts, rows, targets = [0], [], 0
+        grouped = group_spills(outgoing)
+        starts, splits, rows, targets = [0], [], [], 0
         with (root / 'expected.bin').open('wb') as data, (root / 'targets.bin').open('wb') as edges:
-            for w in range(self.graph.width):
-                for base in sorted(k for k in tiles if bank[k] == w):
-                    data.write(values[base:base + 64])
-                    start, mask = targets, 0
-                    for t, bits in sorted(tiles[base].items()):
-                        edges.write(struct.pack('<QII', bits, t, 0))
-                        mask |= bits
-                        targets += 1
-                    rows.append(f'{{{mask}ULL,{base},{start},{targets}}}')
+            def emit_row(base, subscribers):
+                nonlocal targets
+                line = values[base:base + 64]
+                data.write(line)
+                if len(line) < 64:
+                    data.write(bytes(64 - len(line)))
+                start, mask = targets, 0
+                for t, bits in sorted(subscribers.items()):
+                    edges.write(struct.pack('<QII', bits, t, 0))
+                    mask |= bits
+                    targets += 1
+                rows.append(f'{{{mask}ULL,{base},{start},{targets}}}')
+
+            state = [[] for _ in self.banks]
+            for base in sorted(tiles):
+                state[bank[base]].append(base)
+            for bases in state:
+                general = []
+                for base in bases:
+                    nonzero = sum(1 << j for j, v in enumerate(values[base:base + 64]) if v)
+                    if any(bits & nonzero for bits in tiles[base].values()):
+                        general.append(base)
+                    else:
+                        emit_row(base, tiles[base])
+                splits.append(len(rows))
+                for base in general:
+                    emit_row(base, tiles[base])
                 starts.append(len(rows))
+
+            spill_rows = [len(rows)]
+            for t in range(self.count):
+                if t in grouped:
+                    for base, subscribers in sorted(grouped[t].items()):
+                        emit_row(base, subscribers)
+                spill_rows.append(len(rows))
         with (root / 'spill.bin').open('wb') as data:
             for group in outgoing:
                 for record in group:
                     data.write(struct.pack('<IIB3x', *record))
         needs = [len(self.needs[t]) if t in self.fast else 0 for t in range(self.count)]
         groups = [self.cache.get(t, []) if t not in sliced else [] for t in range(self.count)]
+        feedback, feedback_begin = [], [0]
+        index = 0
+        for group in groups:
+            for _, _, overlap in group:
+                if overlap:
+                    feedback.append(f'{{{overlap}ULL,{index}}}')
+                index += 1
+            feedback_begin.append(len(feedback))
         with (root / 'guards.inc').open('w') as out:
             for t in sorted(self.fast):
                 print(f'extern "C" void phase_body_{t}(Model*);', file=out)
@@ -231,10 +294,15 @@ class Guards:
             table(out, 'unsigned', 'needBegin', accumulate(needs, initial=0))
             print('#endif', file=out)
             table(out, 'unsigned', 'qBegin', starts)
-            table(out, 'Row', 'qRows', rows)
+            table(out, 'unsigned', 'qSplit', splits)
+            table(out, 'Row', 'rows', rows)
             table(out, 'unsigned', 'spill', accumulate(map(len, outgoing), initial=0))
+            table(out, 'unsigned', 'spillRows', spill_rows)
             table(out, 'unsigned', 'cacheBegin', accumulate(map(len, groups), initial=0))
-            table(out, 'Key', 'keys', (f'{{{mask}ULL,{base}}}' for g in groups for base, mask in g))
+            table(out, 'Key', 'keys', (f'{{{mask}ULL,{base}}}' for g in groups for base, mask, _ in g))
+            table(out, 'unsigned', 'feedbackBegin', feedback_begin)
+            table(out, 'Feedback', 'feedback', feedback)
+            table(out, 'bool', 'deferred', (int(t in self.deferred) for t in range(self.count)))
             table(out, 'bool', 'eligible', (int(t in self.trials) for t in range(self.count)))
         with (root / 'tables.S').open('w') as out:
             print('.section .rodata', file=out)
@@ -246,8 +314,10 @@ class Guards:
                 print(f'.p2align 6\n.globl mt_{symbol}\n.hidden mt_{symbol}\nmt_{symbol}:\n'
                       f'.incbin "{symbol}.bin"', file=out)
             print('.section .note.GNU-stack,"",@progbits', file=out)
-        print(f'{len(self.fast)} specialized tasks, {len(rows)} state lines, {targets} subscriptions, '
-              f'{sum(map(len, outgoing))} propagated bytes, {sum(map(bool, groups))} reusable tasks')
+        print(f'{len(self.fast)} specialized tasks, {starts[-1]} state lines, {targets} subscriptions, '
+              f'{sum(map(len, outgoing))} scalar checks, {len(rows) - starts[-1]} grouped lines, '
+              f'{sum(map(bool, groups))} reusable tasks, {len(feedback)} feedback lines, '
+              f'{len(self.deferred)} guarded diagnostics')
 
     def policy(self, dense):
         if not dense <= self.trials:

@@ -18,6 +18,9 @@ simulator steps per second for the included examples, not processor scores.
 Each cell shows **first run / repeat** on the same binaries. `heft` uses the
 parent generator (`378c66e0`, dirty-chunk commit). `native` uses the ready
 scheduler from `744442e1`; `optimized` adds specialization and placement.
+The table records that revision, not a new measurement of later changes.
+To reproduce the original comparison, run the commands in a checkout of
+`744442e1`. Running them at the current revision measures the current tools.
 
 | Example | Workers | HEFT (kHz) | Native (kHz) | Optimized (kHz) | Native vs HEFT | Optimized vs HEFT |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
@@ -32,6 +35,44 @@ noise. On memory commit, fitting **reduced** throughput by about 10% versus
 `native`. Measure both paths before choosing one.
 
 [Reproduce the table](#reproduce-the-table) or start with the small example below.
+
+### Processor workload: 100,000 cycles from reset
+
+A separate integration of guarded scheduling, specialization, task reuse
+and the optimized issue queue callback reached **25.996 kHz** on a
+**single-core KMHv3** model, with **25.965 kHz** on independent repeat.
+Whole-process times were 3.8468 s and 3.8514 s. The two-iteration CoreMark
+image was still running when the host stopped at the cycle limit
+(PC `0x80000bca`). These are simulation rates, not CoreMark scores.
+
+- AMD EPYC 9654, 48 workers on separate physical cores in six shared-L3
+  groups on one NUMA node, local memory. Clang/LLVM 23, native code generation.
+- Two fresh processes per measurement, interleaved with other builds.
+  The repeat reversed the starting order. Each rate is
+  `100000 / median(process wall seconds) / 1000`. The clock covers startup,
+  100 reset cycles, the measured cycles, four drain cycles and shutdown,
+  not compilation or calibration.
+- NEMU remained enabled (`DIFFTEST_N=1`, `GSIM_DIFF_BATCH=0`).
+  All 54,992 packets were checked. The DUT retired 239,848 instructions.
+  Separate instrumented runs matched 100,004 state and ordered-event frames
+  and 100,003 enabled reference-step callbacks.
+
+**Reproduction boundary:** this processor run predates the standalone
+integration here. It used a separately generated model and linked host;
+the table is not a measurement of a clean checkout. The RTL, application
+and NEMU are not bundled. With a matching host, use the model build below
+and the same inputs for both executables. For a host with the corresponding
+cycle-limit interface, run each fresh process as follows:
+
+```bash
+export GSIM_THREADS=48 GSIM_MT_EXECUTOR=dense GSIM_MT_CPU_AFFINITY=auto
+export DIFFTEST_N=1 GSIM_DIFF_BATCH=0
+/usr/bin/time -f '%e seconds' "$simulator" -i "$coremark" --diff "$nemu" -b 0 -e 0 -C 100000
+```
+
+Require cycle-limit termination, equal retired counts and complete reference
+checks before comparing times. For a self-contained 100,000-step comparison
+use the FIR filter below.
 
 ## Build and run a comparison
 
@@ -201,16 +242,27 @@ ready, the worker polls the missing publication for at most eight pauses,
 then retries the head. A relaxed poll never authorizes execution. An idle
 worker can prefetch register destination addresses without reading values.
 
-The optional pass substitutes stable whole-byte integer loads only after
-excluding overlapping stores. At runtime a worker must acquire its inputs
-and validate the exact assumptions against the model. Shared register checks
-run at publication; other checks run at the reader or follow a proven scalar
-producer. A fallback publishes the actual result, not a predicted value.
+The optional pass excludes loads that overlap stores, then selects stable
+whole-byte inputs that feed reachable effects, addresses or control. It
+leaves unselected loads in the IR, so any that survive optimization still
+read live data. In chains of enabled writes it can move a calculation into
+the branch that alone uses it. This requires disjoint reads and writes;
+stores retain their original priority.
+
+Workers acquire their inputs before validating assumptions. Register
+publishers split all-zero predictions from other patterns. On fallback, a
+producer compares its actual outputs, grouping dense checks by cache line.
+Only subscribed bytes are read, and only readers of changed bytes have
+their specialization rejected. Sparse checks remain scalar.
+
 Whole-task reuse checks the live read set **and** the existing destinations.
-Pure value caches compare complete keys. Wide integer slices restore their
-payloads; AVX-512-specific paths are selected at compile time. External calls
-and deferred diagnostics keep their ordering edges. The native controller
-still performs reset handling, joins, replay and event flushing.
+If the sets overlap, a fill is valid only if those bytes were unchanged
+across the evaluation. For tasks with deferred assertions, the cache can
+only remember a path that emitted no event. Changes to its inputs force
+re-evaluation. Other external effects cannot be cached. Pure value caches
+compare complete keys. Wide integer slices restore their payloads;
+AVX-512-specific paths are selected at compile time. The native controller
+still handles reset, joins, replay and ordered event flushing.
 
 Placement uses the shared-L3 groups of the allowed CPUs. For timing, reserve
 one physical core per worker, exclude SMT siblings and keep the same CPU and
@@ -218,6 +270,20 @@ memory placement throughout. On systems permitting affinity changes set
 `GSIM_MT_CPU_AFFINITY=auto` before calibration and execution. Build and run on
 the same CPU architecture (`-march=native`). Repeat independent alternating
 pairs and report regressions and A/A noise; don't add separate gains.
+
+## Optional DiffTest integration
+
+For a host using the topdown issue queue plugin, the companion
+[DiffTest branch](https://github.com/YJMSTR/difftest/tree/opt/topdown-iq-bitset)
+ranks only ready, valid, unissued entries. This is a host optimization,
+not a scheduler option. The included examples do not use it.
+
+Use that checkout when building the host, or compile its
+`src/test/csrc/plugin/topdown/topdown_iq_info.cpp` with the host flags
+and replace the previous object. Link exactly one implementation into
+both members of the pair. Keep `DIFFTEST_N=1` and `GSIM_DIFF_BATCH=0`
+during validation and timing. Run the standalone callback comparison
+in the companion README before measuring the complete simulator.
 
 ## Standalone predicate lowering
 
@@ -244,8 +310,9 @@ python3 test/test_mt_specialization.py
 ```
 
 The tests cover per-cycle traces, reset and pending writes, window boundaries,
-packed comparisons with overlapping producers, and inputs that change after
-sampling. The optional pipeline does not require changes to another repository.
+packed comparisons with overlapping producers, conditional writes, guard
+projection and inputs that change after sampling. The optional pipeline
+does not require changes to another repository.
 For a processor run, supply your own matching FIRRTL, model host, application,
 reference machine and build flags. Keep reference checking enabled every step.
 Record the input revisions, retired instructions, cycle count, exit reason,

@@ -227,6 +227,8 @@ $(MT_TOOLS): $(GSIM_BUILD_DIR)/mt/%: tools/mt/%.cpp
 	$(CXX) $$($(LLVM_CONFIG) --cxxflags) -O2 $< -o $@ \
 	  $$($(LLVM_CONFIG) --ldflags --libs core bitreader bitwriter passes --system-libs)
 
+$(GSIM_BUILD_DIR)/mt/reduce: tools/mt/residual.h
+
 $(GSIM_BUILD_DIR)/mt/placement: tools/mt/placement.cpp
 	@mkdir -p $(@D)
 	$(CXX) -std=c++17 -O3 $< -o $@

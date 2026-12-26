@@ -1,4 +1,5 @@
 """Run generated guarded and unmodified task bodies against the same stimuli."""
+import ctypes
 import os
 from pathlib import Path
 import re
@@ -48,6 +49,108 @@ class SpecializationTest(unittest.TestCase):
             self.assertIsNotNone(counts, result)
             self.assertGreater(int(counts[1]), 0)
             self.assertGreater(int(counts[2]), 0)
+
+
+class ResidualTest(unittest.TestCase):
+    def reduce(self, tasks, values):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name)
+        prediction, mask = bytearray(256), bytearray(256)
+        for i, byte in values.items():
+            prediction[i], mask[i] = byte, 255
+        (path / 'prediction').write_bytes(prediction + mask)
+        ir = '\n'.join(f'define void @_ZN4Task7mtTask{t}Ev(ptr %p) {{\n{body}\nret void\n}}'
+                       for t, body in tasks.items())
+        subprocess.run(['llvm-as-23', '-o', 'input.bc'], cwd=path, input=ir, text=True, check=True)
+        subprocess.run([ROOT / 'build/gsim/mt/reduce', 'prediction', 'input.bc', 'out'],
+                       cwd=path, check=True)
+        subprocess.run(['clang++-23', '-O2', '-shared', '-fPIC', 'input.bc', 'out.bc',
+                        '-o', 'test.so'], cwd=path, check=True)
+        lib = ctypes.CDLL(str(path / 'test.so'))
+
+        def compare(t, data):
+            original = (ctypes.c_ubyte * 256)()
+            for i, value in (values | data).items():
+                original[i] = value
+            fitted = type(original).from_buffer_copy(original)
+            for name, buf in [(f'_ZN4Task7mtTask{t}Ev', original), (f'phase_body_{t}', fitted)]:
+                fn = getattr(lib, name)
+                fn.restype = None
+                fn(buf)
+            self.assertEqual(bytes(original), bytes(fitted))
+
+        return compare, [row.split() for row in (path / 'out.map').read_text().splitlines()]
+
+    def test_projected_guards(self):
+        # A known branch and zero mask remove two assumptions. The live
+        # divisor, indexed store address and branch condition are still needed.
+        body = '''
+          %flag = load i8, ptr %p
+          %cond = icmp ne i8 %flag, 0
+          br i1 %cond, label %live, label %other
+        other:
+          %a = getelementptr i8, ptr %p, i64 1
+          %dead = load i8, ptr %a
+          %out = getelementptr i8, ptr %p, i64 64
+          store i8 %dead, ptr %out
+          br label %done
+        live:
+          %b = getelementptr i8, ptr %p, i64 2
+          %unused = load i8, ptr %b
+          %c = getelementptr i8, ptr %p, i64 3
+          %mask = load i8, ptr %c
+          %bits = and i8 %unused, %mask
+          %d = getelementptr i8, ptr %p, i64 4
+          %divisor = load i8, ptr %d
+          %q = udiv i8 77, %divisor
+          %value = add i8 %q, %bits
+          %e = getelementptr i8, ptr %p, i64 5
+          %idx = load i8, ptr %e
+          %ext = zext i8 %idx to i64
+          %offset = and i64 %ext, 7
+          %base = getelementptr i8, ptr %p, i64 64
+          %dst = getelementptr i8, ptr %base, i64 %offset
+          store i8 %value, ptr %dst
+          br label %done
+        done:'''
+        compare, rows = self.reduce({1: body}, {0: 1, 1: 99, 2: 47, 3: 0, 4: 3, 5: 6})
+        guarded = {i for kind, _, *fields in rows if kind == 'R'
+                   for i in range(*map(int, fields))}
+        self.assertEqual(guarded, {0, 3, 4, 5})
+        for value in (0, 1, 127, 255):
+            compare(1, {1: value, 2: 255 - value, 64: 0xff})
+
+    def test_enabled_stores(self):
+        def body(feedback):
+            # Compute the data together, before the enable ladder. Local
+            # single-edge sinking already handles adjacent load/store pairs.
+            header, code = ['%bias = load i8, ptr %p'], []
+            for i in range(40):
+                src = 192 if feedback and i == 9 else 96 + i
+                header.append(f'''
+                  %input{i} = getelementptr i8, ptr %p, i64 {src}
+                  %x{i} = load i8, ptr %input{i}
+                  %sum{i} = add i8 %x{i}, %bias''')
+                code.append(f'''
+                  %enable{i} = getelementptr i8, ptr %p, i64 {i + 1}
+                  %flag{i} = load i8, ptr %enable{i}
+                  %test{i} = icmp ne i8 %flag{i}, 0
+                  br i1 %test{i}, label %write{i}, label %end{i}
+                write{i}:
+                  %dst{i} = getelementptr i8, ptr %p, i64 {192 + i // 2}
+                  store i8 %sum{i}, ptr %dst{i}
+                  br label %end{i}
+                end{i}:''')
+            return '\n'.join(header + code)
+
+        compare, rows = self.reduce({1: body(False), 2: body(True)}, {0: 17})
+        self.assertEqual({int(row[1]) for row in rows if row[0] == 'L'}, {1})
+        for flags in ([0], [1], [0, 255], [128, 0], [1, 1, 0]):
+            for t in (1, 2):
+                state = {i: (i * 31) & 255 for i in range(1, 256)}
+                state.update({i + 1: flags[i % len(flags)] for i in range(40)})
+                compare(t, state)
 
 
 if __name__ == '__main__':
