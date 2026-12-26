@@ -3,7 +3,7 @@ from pathlib import Path
 
 def batches(moves):
     out = []
-    end = -1
+    end = 0
     for dst, n, const, arg in sorted(moves):
         if (
             not all(isinstance(v, int) and not isinstance(v, bool) for v in (dst, n, const, arg))
@@ -12,9 +12,10 @@ def batches(moves):
             or const not in (0, 1)
             or dst > 0xFFFFFFFF
             or arg < 0
-            or arg > 0x7FFFFFFFFFFFFFFF
+            or (not const and arg > 0x7FFFFFFFFFFFFFFF)
         ):
             raise ValueError("invalid transfer move")
+        # Literals carry the unsigned bit pattern, not a pointer offset.
         if const and arg >= (1 << (8 * n)):
             raise ValueError("literal transfer value exceeds field width")
         if not out or dst != end or out[-1][0][0] // 64 != (dst + n - 1) // 64:

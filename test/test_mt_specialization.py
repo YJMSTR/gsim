@@ -32,6 +32,32 @@ class ScheduleTest(unittest.TestCase):
             self.assertEqual(graph.edges[1], [0])
 
 
+class TransferTest(unittest.TestCase):
+    def test_unsigned_literals_and_copy(self):
+        emit = runpy.run_path(str(ROOT / 'tools/mt/transfer.py'))['emit']
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            src = path / 'moves.cpp'
+            emit({0: [(8, 8, 1, 1 << 63), (16, 8, 1, (1 << 64) - 1),
+                       (24, 8, 0, 0)]}, src)
+            subprocess.run(['clang++-23', '-std=c++17', '-O2', '-DGSIM_MT_CHECK',
+                            '-shared', '-fPIC', src, '-o', path / 'moves.so'], check=True)
+            move = ctypes.CDLL(str(path / 'moves.so')).spindle_group
+            move.argtypes = (ctypes.c_void_p, ctypes.c_uint)
+            move.restype = None
+            data = (ctypes.c_ubyte * 33)(*range(33))
+            move(data, 0)
+            self.assertEqual(bytes(data), bytes(range(8)) + b'\0' * 7 + b'\x80' +
+                             b'\xff' * 8 + bytes(range(8)) + b'\x20')
+
+    def test_invalid_ranges(self):
+        batches = runpy.run_path(str(ROOT / 'tools/mt/transfer.py'))['batches']
+        for moves in ([(0, 8, 1, 1 << 64)], [(0, 4, 1, 1 << 32)], [(0, 8, 1, -1)],
+                      [(0, 8, 0, 1 << 63)], [(-1, 1, 1, 0)], [(0, 8, 1, 0), (7, 2, 0, 16)]):
+            with self.subTest(moves=moves), self.assertRaises(ValueError):
+                batches(moves)
+
+
 class SpecializationTest(unittest.TestCase):
     def compare(self, directory, fir, driver, start, samples, window):
         env = dict(os.environ, GSIM_THREADS='4', GSIM_MT_EXECUTOR='dense', GSIM_MT_CONE_ACTIVITY='1')

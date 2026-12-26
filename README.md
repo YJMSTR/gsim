@@ -7,6 +7,58 @@ uses observations to choose optimizations, **not** to decide whether a result
 is correct. The original task remains available when an assumption fails.
 Neither path batches `step()` calls or changes reference-check frequency.
 
+## Quick start: choose a build
+
+Run these Bash commands from the repository root on Linux x86-64. The
+included memory example needs no external RTL, image or reference machine.
+
+### Direct ready: no training
+
+Install GNU Make, Flex, Bison, GMP development headers and Clang 19 or
+newer. This path does not need the LLVM development tools, a profile or
+a calibration run. Set the worker count **before** generating the model.
+
+```bash
+set -euo pipefail
+export GSIM_THREADS=4 GSIM_MT_EXECUTOR=dense
+unset GSIM_MT_COST_OVERRIDE GSIM_MT_BUBBLE_PROFILE GSIM_MT_DENSE_TRIAL
+make -j4 build-gsim CXX=clang++
+work=$(mktemp -d)
+mkdir "$work/model"
+build/gsim/gsim --mt-mode=on --mt-scheduler=ready --mt-target-tasks=64 \
+  --mt-lookahead-window=16 --dir "$work/model" test/mt-memory-commit.fir
+clang++ -std=c++17 -O3 -march=native -pthread -fbracket-depth=2048 \
+  -Wno-parentheses-equality -I "$work/model" "$work/model/"*.cpp \
+  test/mt-memory-commit.cpp -o "$work/emu"
+"$work/emu"
+```
+
+Expect `65481b27f51b3e1a` after 10,000 steps. Stop here to run without
+training. To change the width, generate into a new directory and rebuild.
+
+### Optional: train and run the fitted model
+
+Keep the same shell and generated model. Add Python 3.10+, GNU binutils,
+Clang 23 and matching LLVM 23 development files. The driver below takes no
+arguments, so the builder runs it once for sampling without `--train`.
+It also runs timing probes to choose placement.
+
+```bash
+make -j4 build-mt-tools CXX=clang++-23 LLVM_CONFIG=llvm-config-23
+python3 tools/mt/build.py --model "$work/model" --out "$work/pair" \
+  --start 0 --samples 128 --window 16 -j 4 -- test/mt-memory-commit.cpp
+"$work/pair/native"
+"$work/pair/optimized"
+```
+
+Both must print the same checksum as `emu`. `native` is the unfitted
+control produced **during** training; use `emu` above to skip training
+entirely. Run `optimized` again without rebuilding to reuse the fitted
+plan. For your own model, replace the FIRRTL and driver in both steps.
+Pass one `--train "driver arguments"` per calibration workload before
+`--`, then pass the actual workload arguments to the executable at run
+time. Use a fresh `--out` directory for each fit.
+
 ## Representative performance
 
 On the included FIR filter, **ready scheduling alone was fastest at four
@@ -38,41 +90,120 @@ noise. On memory commit, fitting **reduced** throughput by about 10% versus
 
 ### Processor workload: 100,000 cycles from reset
 
-A separate integration of guarded scheduling, specialization, task reuse
-and the optimized issue queue callback reached **25.996 kHz** on a
-**single-core KMHv3** model, with **25.965 kHz** on independent repeat.
-Whole-process times were 3.8468 s and 3.8514 s. The two-iteration CoreMark
-image was still running when the host stopped at the cycle limit
-(PC `0x80000bca`). These are simulation rates, not CoreMark scores.
+**Use the direct ready build for this workload.** On a single-core KMHv3
+model, offline fitting reduced throughput in all six comparisons. The
+two-iteration CoreMark image was still running at the cycle limit. These
+are simulation rates, not CoreMark scores. Earlier results near 26 kHz
+used a different integration and did not reproduce in this comparison.
 
-- AMD EPYC 9654, 48 workers on separate physical cores in six shared-L3
-  groups on one NUMA node, local memory. Clang/LLVM 23, native code generation.
-- Two fresh processes per measurement, interleaved with other builds.
-  The repeat reversed the starting order. Each rate is
-  `100000 / median(process wall seconds) / 1000`. The clock covers startup,
-  100 reset cycles, the measured cycles, four drain cycles and shutdown,
-  not compilation or calibration.
-- NEMU remained enabled (`DIFFTEST_N=1`, `GSIM_DIFF_BATCH=0`).
-  All 54,992 packets were checked. The DUT retired 239,848 instructions.
-  Separate instrumented runs matched 100,004 state and ordered-event frames
-  and 100,003 enabled reference-step callbacks.
+| Build | GSIM feedback | kHz, first / repeat | Process seconds, first / repeat | A/A gap |
+| --- | --- | ---: | ---: | ---: |
+| Direct ready (`emu`) | None | 15.098 / 15.023 | 6.6236 / 6.6564 | 0.38% |
+| Ready control (`native`) | None | 14.892 / 14.952 | 6.7151 / 6.6881 | 0.85% |
+| Fitted (`optimized`) | Offline GSIM profile | 14.165 / 14.179 | 7.0596 / 7.0525 | 0.08% |
 
-**Reproduction boundary:** this processor run predates the standalone
-integration here. It used a separately generated model and linked host;
-the table is not a measurement of a clean checkout. The RTL, application
-and NEMU are not bundled. With a matching host, use the model build below
-and the same inputs for both executables. For a host with the corresponding
-cycle-limit interface, run each fresh process as follows:
+All three used one model generated by GSIM `f7d9ba08` and the same 51 host
+objects from [DiffTest `bcf3f097`](https://github.com/YJMSTR/difftest/commit/bcf3f0976f079a9d845d4e15313dfd3c35d6f7fd).
+The optional tools used the wide schedule reader from `e5e5b514` and
+the unsigned transfer fix in this revision. Neither changes the generator.
+The direct build does not run the trainer. `native` shares the fitted
+build's raw LLVM objects but uses no fitted decisions. Compiler PGO and
+BOLT were off throughout. The fitted build sampled both CoreMark and
+MicroBench; CoreMark is **not** a held-out workload.
+
+- AMD EPYC 9654, 48 physical cores in six shared-L3 groups on one NUMA
+  node, local memory. Clang 24 generator, Clang/LLVM 23 model and host.
+- After two consecutive A/A processes per build, run three alternating
+  rounds of `emu`, `native`, `optimized`, reversing order each round.
+  Repeat with the opposite starting order. Each rate is `100 / median(s)`,
+  including startup, 100 reset cycles, 100,000 guest cycles, four drain
+  cycles and shutdown. A/A is the longer time divided by the shorter, minus
+  one. Median paired throughput fell 6.24% / 5.70% versus direct ready.
+- NEMU remained enabled. Separate diagnostic links matched a same-graph
+  FIFO control across 100,004 post-reset state and ordered-event frames,
+  30 event types, 100,003 enabled step callbacks and 54,992 reference
+  comparisons. Require cycle-limit termination, 239,848 retired
+  instructions and PC `0x80000bca` on the measured image.
+- Build and calibration are outside the process clock. The direct build
+  took 222.12 s after generation (10 jobs). The optional build used the
+  existing host objects and took 637.57 s including two sampling runs and
+  eight placement probes. That job paused for resource contention; its
+  elapsed time is not a clean build-speed comparison. No timed simulation
+  included a pause.
+
+#### Processor: direct build without training
+
+The RTL, matching generated host interfaces, application images and NEMU
+are external inputs. The FIR filter below needs none of them. For the
+processor run, set `NOOP_HOME` to the design root, `RTL_DIR` to the directory
+containing `SimTop.fir`, `DT` to the companion DiffTest checkout, `NEMU_HOME`
+to the reference directory, and `nemu`, `coremark` and `microbench` to
+the corresponding files. Use absolute paths without spaces. Allow enough
+memory for generation (about 150 GiB peak RSS for this input). Pin both
+simulators to the same physical cores and local memory during calibration
+and timing (here `numactl --physcpubind=128-143,152-183 --membind=1 bash`).
+The direct model and optional tools were compiled with 10 and 4 jobs,
+respectively. Run from the GSIM checkout:
 
 ```bash
+set -euo pipefail
+unset GSIM_MT_COST_OVERRIDE GSIM_PROFILE_DIR GSIM_SAMPLE_START GSIM_SAMPLE_COUNT
+unset GSIM_MT_BUBBLE_PROFILE GSIM_MT_DENSE_TRIAL GSIM_PGO_CFLAGS
 export GSIM_THREADS=48 GSIM_MT_EXECUTOR=dense GSIM_MT_CPU_AFFINITY=auto
 export DIFFTEST_N=1 GSIM_DIFF_BATCH=0
-/usr/bin/time -f '%e seconds' "$simulator" -i "$coremark" --diff "$nemu" -b 0 -e 0 -C 100000
+work=$(mktemp -d)
+sim=$work/gsim-compile
+mkdir -p "$sim/model"
+make -j8 build-gsim CXX=clang++
+GSIM_MT_CONE_ACTIVITY=1 build/gsim/gsim --mt-mode=on --mt-scheduler=ready \
+  --mt-target-tasks=4800 --mt-lookahead-window=16 --cpp-max-size-KB=4096 \
+  --sep-mod=__DOT__ --sep-aggr=__DOT__ --dir "$sim/model" "$RTL_DIR/SimTop.fir"
+make -C "$DT" -j10 gsim-build-emu NOOP_HOME="$NOOP_HOME" BUILD_DIR="$work" \
+  RTL_DIR="$RTL_DIR" GEN_CSRC_DIR="$NOOP_HOME/build/generated-src" \
+  NUM_CORES=1 NEMU_HOME="$NEMU_HOME" REF=Nemu NO_DIFF=0 EMU_THREADS=48 \
+  WITH_CHISELDB=0 WITH_CONSTANTIN=0 WITH_SPIKE_DASM=1 OBJCACHE= \
+  MMA_BACKEND=cpu MMA_BATCH_SIZE=64 MMA_BACKPRESSURE_FACTOR=4 \
+  GSIM_CXX=clang++-23 PGO_WORKLOAD= PGO_CFLAGS= PGO_LDFLAGS= PGO_BOLT=0 LLVM_BOLT= \
+  EMU_OPTIMIZE='-O3 -march=znver4 -DCPU_XIANGSHAN -DGSIM_MT_DENSE_OWNER_READY_FLAGS_COMPILE=1'
+run_cm() {
+  python3 - "$1" -i "$coremark" --diff "$nemu" -b 0 -e 0 -C 100000 <<'PY'
+import subprocess, sys, time
+start = time.monotonic_ns()
+subprocess.run(sys.argv[1:], check=True, stdin=subprocess.DEVNULL)
+print(f"{sys.argv[1]}: {(time.monotonic_ns() - start) / 1e9:.6f} seconds")
+PY
+}
+run_cm "$sim/emu"
 ```
 
-Require cycle-limit termination, equal retired counts and complete reference
-checks before comparing times. For a self-contained 100,000-step comparison
-use the FIR filter below.
+Stop here for a completely untrained run.
+
+#### Processor: offline training and paired comparison
+
+For the optional comparison,
+keep the same shell, model, CPU set and host objects. Each `--train` run
+starts from reset. The sampling window starts at step 15,587 and spans 513
+steps. Build into a fresh directory; placement may differ across builds.
+
+```bash
+make -j4 build-mt-tools CXX=clang++-23 LLVM_CONFIG=llvm-config-23
+python3 tools/mt/build.py --model "$sim/model" --out "$work/pair" \
+  --start 15587 --samples 513 --window 16 -j 10 \
+  --train "-i $coremark --diff $nemu -b 0 -e 0 -C 20000" \
+  --train "-i $microbench --diff $nemu -b 0 -e 0 -C 20000" \
+  -- "$sim/other/"*.o -lz -lzstd -ldl
+direct=$sim/emu control=$work/pair/native fitted=$work/pair/optimized
+for exe in "$direct" "$control" "$fitted"; do run_cm "$exe"; run_cm "$exe"; done
+for first in 0 1; do
+  for round in 0 1 2; do
+    if (( (first + round) % 2 )); then
+      run_cm "$fitted"; run_cm "$control"; run_cm "$direct"
+    else
+      run_cm "$direct"; run_cm "$control"; run_cm "$fitted"
+    fi
+  done
+done
+```
 
 ## Build and run a comparison
 
