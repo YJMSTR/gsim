@@ -22,8 +22,15 @@ def read_times(path, count):
 class Schedule:
     def __init__(self, model, width):
         self.width = width
-        with (model / 'mt-schedule.csv').open() as stream:
-            rows = sorted(csv.DictReader(stream), key=lambda r: int(r['task']))
+        path = model / 'mt-schedule.csv'
+        with path.open() as stream:
+            # A single task can list hundreds of KiB of scalar names.
+            limit = csv.field_size_limit()
+            try:
+                csv.field_size_limit(max(limit, path.stat().st_size))
+                rows = sorted(csv.DictReader(stream), key=lambda r: int(r['task']))
+            finally:
+                csv.field_size_limit(limit)
         n = len(rows)
         if not n or [int(r['task']) for r in rows] != list(range(n)):
             raise ValueError('expected consecutive task ids')

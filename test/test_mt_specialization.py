@@ -1,14 +1,35 @@
 """Run generated guarded and unmodified task bodies against the same stimuli."""
+import csv
 import ctypes
 import os
 from pathlib import Path
 import re
+import runpy
 import subprocess
 import sys
 import tempfile
 import unittest
 
 from test_mt_state_tasks import GSIM, ROOT, TRACE_HARNESS, chain_design, CHAIN_TRACE_HARNESS
+
+
+class ScheduleTest(unittest.TestCase):
+    def test_wide_scalar_list(self):
+        schedule = runpy.run_path(str(ROOT / 'tools/mt/schedule.py'))['Schedule']
+        with tempfile.TemporaryDirectory() as tmp:
+            model = Path(tmp)
+            names = ' '.join(f'net_{i}' for i in range(20000))
+            (model / 'mt-schedule.csv').write_text(
+                'task,worker,fixed,state,parents,scalars\n'
+                '1,1,0,2,0,shared last\n'
+                f'0,0,0,1,,{names} shared\n')
+            limit = csv.field_size_limit()
+            graph = schedule(model, 2)
+            self.assertEqual(csv.field_size_limit(), limit)
+            self.assertEqual(graph.scalars['net_19999'], 0)
+            self.assertEqual(graph.scalars['last'], 1)
+            self.assertEqual(graph.scalars['shared'], -1)
+            self.assertEqual(graph.edges[1], [0])
 
 
 class SpecializationTest(unittest.TestCase):
