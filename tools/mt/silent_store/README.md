@@ -89,3 +89,33 @@ Run with the simulator's normal untrained multithreaded dense settings, for exam
   `sparse` reduced wall time by +6.33% (independently cross-checked at +6.18%, 12/12 pairs won).
 - Diagnostic counters (`audit` mode only, excluded from timed binaries): 94.0% of guarded
   stores wrote an unchanged value.
+
+## Optional vector / i128 extension (`VS_VEC=1`)
+
+`silent.cpp` supports an additional pure-static type extension controlled by the `VS_VEC`
+environment variable at compile time:
+
+- `VS_VEC=0` (or unset): exact original behavior (only 8/16/32/64-bit scalar integer stores),
+  reproducing the original `sparse` / `broad` site selection bit for bit.
+- `VS_VEC=1` (`broad` + vector/i128 extension): in addition to the original scalar stores,
+  also filters integer vector stores of total width <= 512 bits (multiple of 8 bits) and
+  `i128` stores on the exact same selected lines, provided the store's byte range lies
+  completely within one 64-byte cache line. Each store instruction counts as 1 site in the
+  same `stores_per_line <= 8` density counter (the density counter is evaluated before type
+  filtering, identical to `VS_VEC=0`), so the original scalar selection is an exact subset.
+
+Implementation: vector store values are bitcast in LLVM IR to an equal-width scalar integer
+(`iW`) for the `old != next` comparison and aligned load; the original vector store executes
+unchanged whenever a difference exists. IR memory-effect and `writeonly`/`initializes`
+relaxation and module verification are identical to the scalar pass.
+
+Measured on KMHv3 48T (`taskset 128-143,152-183`, NEMU N=1, `DIFFTEST_N=1 GSIM_DIFF_BATCH=0`,
+no offline training, no PGO): CoreMark 100k commit trace (116,029 records) and MicroBench
+100k (66,251 records) and MicroBench GOOD TRAP (160,535 records) traces match baseline bit for bit.
+In paired interleaved runs of `broad` (`VS_VEC=0`) vs `VS_VEC=1` on `broad` lines:
+- Independent Astra series (8 pairs CoreMark, 6 pairs MicroBench): +1.86% wall reduction on
+  CoreMark 100k (median ~4.99s, ~20.04 kHz) and +2.04% on MicroBench 100k.
+- Independent second series (6 pairs CoreMark, ~20.4s per FIFO lock ticket): median 4.901s
+  (~20.4 kHz) vs 5.027s baseline, 6/6 paired wins with median +2.01% wall reduction.
+- PMU (100% counter running time): L2 change-to-X exclusive transitions drop ~10% on both
+  CoreMark (-10.81%) and MicroBench (-9.99%) vs baseline.

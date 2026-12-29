@@ -18,7 +18,7 @@ using namespace llvm;
 namespace {
 struct Site {
   StoreInst *store;
-  unsigned line, tag;
+  unsigned line, tag, offset, index, bits;
 };
 
 // A previous write-only contract is no longer justified. Cover direct callers
@@ -50,6 +50,11 @@ struct SilentStores : RequiredPassInfoMixin<SilentStores> {
   PreservedAnalyses run(Module &m, ModuleAnalysisManager &) {
     const auto mode=StringRef(std::getenv("ASTRA_MODE"));
     const bool audit=mode=="audit";
+    const auto variant=StringRef(std::getenv("VS_VEC"));
+    if (variant!="0" && variant!="1") report_fatal_error("set VS_VEC to 0 or 1");
+    const bool extend=variant=="1";
+    std::string selected;
+    raw_string_ostream records(selected);
     if (!audit && mode!="sparse" && mode!="broad") report_fatal_error("unknown store policy");
     auto file=MemoryBuffer::getFile(std::getenv("ASTRA_LINES"),false,false);
     if (!file) report_fatal_error("cannot map static line classes");
@@ -79,15 +84,25 @@ struct SilentStores : RequiredPassInfoMixin<SilentStores> {
             uint64_t(off)/64>=tags.size()) continue;
         const unsigned line=off/64, tag=uint8_t(tags[line]);
         if (!tag) continue;
-        ++density[line];
-        auto *ty=dyn_cast<IntegerType>(s->getValueOperand()->getType());
-        if (!ty) continue;
-        const auto bits=ty->getBitWidth();
-        if ((bits!=8 && bits!=16 && bits!=32 && bits!=64) || off%64+bits/8>64) continue;
-        sites.push_back({s,line,tag});
+        // Density counts every simple tagged store, even if its type is rejected.
+        const unsigned index=++density[line];
+        Type *ty=s->getValueOperand()->getType();
+        unsigned bits;
+        if (auto *scalar=dyn_cast<IntegerType>(ty)) {
+          bits=scalar->getBitWidth();
+          if (bits!=8 && bits!=16 && bits!=32 && bits!=64 && !(extend && bits==128)) continue;
+        } else {
+          auto *vec=dyn_cast<FixedVectorType>(ty);
+          if (!extend || !vec || !vec->getElementType()->isIntegerTy()) continue;
+          const auto width=vec->getPrimitiveSizeInBits().getFixedValue();
+          if (width>512 || width%8) continue;
+          bits=width;
+        }
+        if (off%64+bits/8>64) continue;
+        sites.push_back({s,line,tag,unsigned(off%64),index,bits});
       }
       DenseMap<unsigned,bool> seen;
-      for (auto [s,line,tag]:sites) {
+      for (auto [s,line,tag,offset,index,bits]:sites) {
         const unsigned n=density[line], ccd=tag&15;
         const bool narrow=ccd>=3 && n<=4;
         if (!narrow && (mode=="sparse" || ccd<2 || n>8)) continue;
@@ -98,11 +113,16 @@ struct SilentStores : RequiredPassInfoMixin<SilentStores> {
         IRBuilder<> b(s);
         Value *next=b.CreateFreeze(s->getValueOperand());
         s->setOperand(0,next);
-        bytes+=next->getType()->getIntegerBitWidth()/8;
+        records<<"VS-SITE "<<f.getName()<<' '<<line<<' '<<offset<<' '<<index<<' '<<n
+               <<' '<<tag<<' '<<bits<<' '<<*next->getType()<<'\n';
+        bytes+=bits/8;
+        // Freeze once for both the original typed store and its whole-value test.
+        auto *word=b.getIntNTy(bits);
+        Value *newBits=b.CreateBitCast(next,word);
         // Do not read padding or other producers' bytes. Do not compare a Q copy:
         // earlier stores on this same path can have changed the actual D value.
-        Value *old=b.CreateAlignedLoad(next->getType(),s->getPointerOperand(),s->getAlign());
-        Value *different=b.CreateICmpNE(b.CreateFreeze(old),next);
+        Value *old=b.CreateAlignedLoad(word,s->getPointerOperand(),s->getAlign());
+        Value *different=b.CreateICmpNE(b.CreateFreeze(old),newBits);
         if (audit) {
           if (!counts) counts=auditStorage(m);
           account(b,counts,2*bucket,b.getInt64(1));
@@ -124,6 +144,7 @@ struct SilentStores : RequiredPassInfoMixin<SilentStores> {
       }
     }
     if (verifyModule(m,&errs())) report_fatal_error("IR verification failed");
+    errs()<<selected;
     errs()<<"ASTRA-SITES "<<functions<<' '<<groups<<' '<<bytes;
     for (unsigned v:totals) errs()<<' '<<v;
     errs()<<'\n';
