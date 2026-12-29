@@ -51,8 +51,9 @@ are considered, and each candidate byte range must lie completely inside its 64-
 Build with LLVM 23 (matching the compiler used for the model objects):
 
 ```sh
-clang++-23 -O3 -fPIC -shared -fpass-plugin=...  # or compile plugin directly:
-clang++-23 -std=c++17 -O3 -fPIC -shared silent.cpp $(llvm-config-23 --cxxflags --ldflags) -o silent.so
+clang++-23 -I/usr/lib/llvm-23/include -std=c++17 -D_GNU_SOURCE -D_GLIBCXX_USE_CXX11_ABI=1 \
+  -D__STDC_CONSTANT_MACROS -D__STDC_FORMAT_MACROS -D__STDC_LIMIT_MACROS -fno-exceptions \
+  -O2 -fPIC -shared silent.cpp -o silent.so -L/usr/lib/llvm-23/lib -lLLVM-23
 ```
 
 ## Applying to task objects and linking
