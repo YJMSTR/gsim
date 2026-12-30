@@ -1,4 +1,90 @@
-# GSIM-MT: guarded ready scheduling
+# GSIM-MT: Mega, 48-worker KMHv3 backend
+
+Mega overlaps adjacent simulator steps without advancing the host or the
+reference model. It is a fixed integration for **one guest core**, not a
+new default executor. The base generator is `f7d9ba08`; its general-purpose
+[ready scheduler](#guarded-ready-scheduling) remains available separately.
+
+## Mega: what runs concurrently
+
+- Lane zero runs on the host thread. The other 47 workers may start a bank
+  update as soon as its conflicting operations from the previous step have
+  retired. A generation number and a bitmap record actual completions, not
+  just the position of a moving queue head.
+- `tools/mt/mega/cut.py` intersects byte ranges for updates, logic, probes
+  and host ports. Of 506 candidate roots, 205 may run ahead. Three need
+  direct completion credits for previous writes not ordered by an update.
+  The host still controls port access, event delivery and reference steps.
+- Task compilation packs compatible integer operations into SIMD lanes, then
+  compares eligible stores against the current destination. Runtime reuse
+  requires exact masked input equality. A feedback change or a deferred
+  event invalidates the snapshot. No workload profile or PGO is required.
+
+## Build Mega
+
+Linux x86-64, Python 3.10+, Clang/LLVM 23 including development headers,
+GNU binutils, zlib and zstd are required. The reference build uses native
+code generation on AMD EPYC 9654 with AVX-512BW. Run from the repository root.
+The following checks and LLVM plugin build do not need a processor model:
+
+```sh
+python3 test/test_mt_mega.py
+work=$(mktemp -d)
+python3 tools/mt/mega/build.py --plugins-only --out "$work/plugins"
+```
+
+**Processor inputs are external.** The repository contains the backend,
+not the generated KMHv3 design, host objects, workload or NEMU. A plain
+`--mt-scheduler=ready` model is not a substitute. Set `MEGA_INPUTS` to the
+matching build bundle. Its `manifest.json` binds the generated headers and
+lane orders, byte footprints, bank layout, task bitcode, symbol map, line
+classes, host objects and ordered link groups to this one integration.
+The builder checks the manifest before interpreting any paths. It verifies
+each input used, regenerates the cut and bank tables, and compiles the
+runtime from source. Missing task objects are rebuilt from bitcode. Add
+`--rebuild` to recompile all 1,555 task units, including those without
+eligible stores.
+
+```sh
+python3 tools/mt/mega/build.py --inputs "$MEGA_INPUTS" --out "$work/build" -j 4 --observer
+```
+
+The builder rejects a different cut, task object, runtime or linked image.
+Compiler, CPU target and linker changes can affect byte identity. The SHA-256
+of `mega` is `9195f0fa245f32b3b8b492e3b6e7309a9269fa734b2cc6c342aea91c5159407f`.
+`observer` is a separate executable that records frames and forwards every
+original DiffTest call. Never use it for timing.
+
+## Run the single-core processor
+
+Use a fresh working directory for each process. Set `CORES` to 48 distinct
+physical cores on one NUMA node and `INPUTS` to an absolute path containing
+the two-iteration image and the reference library. The host uses a single
+DiffTest slot, a single reset sequence before receiver construction, and
+no reset after admitting cross-step work.
+
+```sh
+export GSIM_THREADS=48 GSIM_MT_EXECUTOR=dense GSIM_MT_CPU_AFFINITY=auto
+export DIFFTEST_N=1 GSIM_DIFF_BATCH=0 NEMU_HOME="$INPUTS"
+mkdir "$work/run"
+(cd "$work/run" && taskset -c "$CORES" "$work/build/mega" \
+  -i "$INPUTS/coremark-2-iteration.bin" --diff "$INPUTS/riscv64-nemu-interpreter-so" \
+  -s 0 -b 0 -e 0 -C 100000)
+```
+
+Require DiffTest enabled, cycle-limit termination at PC `0x80000bca`,
+239,848 retired instructions and `cycleCnt=100000`. For a separate check,
+run `observer` with the same arguments in a new directory. Expect one
+zero-step and 100,002 one-step calls. `frames.bin` contains each step byte
+followed by 3,944 state bytes, with SHA-256
+`f538d8e81195211215eb434cd32c599b99cb229882742142cc5fd878f2584a22`.
+
+The reference image took a median **4.711377 s (21.225 kHz)** over six
+fresh processes on the host above. This includes loading, reset, DiffTest
+and shutdown. It is a simulation rate for a fixed window, not a completed
+CoreMark score. The older measurements below used different builds.
+
+## Guarded ready scheduling
 
 GSIM compiles FIRRTL to a C++ simulator. The `ready` scheduler can issue a
 later task while the queue head waits for another worker. Optional offline
